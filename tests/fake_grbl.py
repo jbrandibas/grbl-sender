@@ -11,14 +11,18 @@ What it simulates:
   default so sender bugs fail loudly, or silently drops bytes like real GRBL
 - ``ok`` / ``error:N`` per line, ``error:11`` for over-long lines, scripted errors
 - ``\\r`` and ``\\n`` both end a line, as in GRBL (so ``\\r\\n`` yields two ``ok``s)
-- Real-time bytes handled immediately, never entering the RX buffer
+- Real-time bytes never enter the RX buffer. Those in one ``write`` are handled as one
+  pass of GRBL's real-time loop: status report first (showing the state from before the
+  pass), then hold / jog cancel, then cycle start (dropped if a hold is in the same pass)
+- Physical Pause, Resume and Reset buttons (``press_pause`` etc.)
 - State changes: Idle, Run, Hold, Jog, Alarm; feed hold, resume, jog cancel, soft reset
 - Feed hold decelerates: ``Hold:1`` until ``complete_motion()``, then ``Hold:0``.
   A soft reset during ``Hold:1`` is a reset during motion (``ALARM:3``). A feed hold
   while Idle goes straight to ``Hold:0``. A cycle start (``~``) only resumes ``Hold:0``;
   during ``Hold:1`` it is dropped. Resuming returns to Run, or to Idle if nothing was moving
-- ``M0``/``M1`` program pause goes to ``Hold:0`` (immediately; real GRBL waits for the
-  planner to empty first)
+- ``M0`` program pause goes to ``Hold:0`` (immediately; real GRBL waits for the
+  planner to empty first). As in GRBL, the hold happens inside that line's processing:
+  its ``ok`` and every later line wait until a cycle start
 - Alarms on demand. Hard/soft limit alarms (1, 2) lock everything until a soft reset.
   All other alarms reset the controller at once: the RX buffer is flushed (lines already
   sent never get a reply), then the welcome and unlock lines are printed
@@ -52,7 +56,7 @@ UNLOCKED_MSG = "[MSG:Caution: Unlocked]"
 RESET_TO_CONTINUE_MSG = "[MSG:Reset to continue]"
 
 _MOTION_STATES = frozenset({"Run", "Jog", "Home"})
-_PROGRAM_PAUSE = frozenset({"M0", "M00", "M1", "M01"})
+_PROGRAM_PAUSE = frozenset({"M0", "M00"})  # M1 is ignored by GRBL 1.1
 _AXIS_WORD = re.compile(r"[XYZ][-+.\d]")
 _SETTING_WRITE = re.compile(r"\$(\d+|N\d)=.*")
 _QUERY_REPLIES: dict[str, list[str]] = {
@@ -111,8 +115,10 @@ class FakeGrbl(Transport):
         self._open = False
         self._unplugged = False
         self._locked_until_reset = False
+        self._program_paused = False
         self._status_count = 0
         self._resume_to = "Run"  # state a cycle start returns to from a completed hold
+        self._program_paused = False  # inside an M0: line processing is suspended
 
     # --- Transport -------------------------------------------------------------------
 
@@ -132,12 +138,22 @@ class FakeGrbl(Transport):
         return self._open and not self._unplugged
 
     def write(self, data: bytes) -> None:
+        """Real-time bytes in one write are handled as one pass of GRBL's real-time loop
+        (see ``_run_realtime_pass``); a soft reset acts at once and drops the others."""
         self._check_link()
+        pending: set[bytes] = set()
         for byte in data:
-            if is_realtime_byte(byte):
-                self._realtime(bytes([byte]))
-            else:
+            if not is_realtime_byte(byte):
                 self._receive(byte)
+                continue
+            command = bytes([byte])
+            self.realtime_received.append(command)
+            if command == SOFT_RESET:
+                pending.clear()
+                self._soft_reset()
+            else:
+                pending.add(command)
+        self._run_realtime_pass(pending)
 
     def read_line(self, timeout: float) -> str | None:
         self._check_link()
@@ -166,7 +182,7 @@ class FakeGrbl(Transport):
         Returns False if there is no complete line, the planner is stalled, or GRBL is
         locked after a critical alarm.
         """
-        if self.planner_full or self._locked_until_reset:
+        if self.planner_full or self._locked_until_reset or self._program_paused:
             return False
         end = next((i for i, b in enumerate(self._rx) if b in (0x0A, 0x0D)), None)
         if end is None:
@@ -213,6 +229,18 @@ class FakeGrbl(Transport):
     def unplug(self) -> None:
         self._unplugged = True
 
+    # Physical buttons on the control box. They act like the real-time commands but
+    # are not recorded in ``realtime_received``, so tests can tell them from the sender.
+
+    def press_pause(self) -> None:
+        self._run_realtime_pass({FEED_HOLD})
+
+    def press_resume(self) -> None:
+        self._run_realtime_pass({CYCLE_START})
+
+    def press_reset(self) -> None:
+        self._soft_reset()
+
     def status_report(self) -> str:
         state = self.state if self.substate is None else f"{self.state}:{self.substate}"
         parts = [state, f"MPos:{_axes(self.mpos)}", f"FS:{self.feed:.0f},{self.spindle:.0f}"]
@@ -249,28 +277,41 @@ class FakeGrbl(Transport):
         self._rx.append(byte)
         self.max_rx_bytes_used = max(self.max_rx_bytes_used, len(self._rx))
 
-    def _realtime(self, command: bytes) -> None:
-        self.realtime_received.append(command)
-        if command == SOFT_RESET:
-            self._soft_reset()
-        elif command == STATUS_QUERY:
+    def _run_realtime_pass(self, flags: set[bytes]) -> None:
+        """Apply real-time flags in GRBL 1.1's ``protocol_exec_rt_system`` order.
+
+        The status report is printed before a hold or resume in the same pass, so it
+        shows the state from before them. A cycle start is ignored when a feed hold or
+        jog cancel is in the same pass. Both are unconfirmed (HARDWARE-CHECKS #22).
+        """
+        if STATUS_QUERY in flags:
             self._out.append(self.status_report())
-        elif self._locked_until_reset:
+        if self._locked_until_reset:
             return
-        elif command == FEED_HOLD:
-            if self.state == "Run":
-                self._hold(substate=1, resume_to="Run")  # decelerating
-            elif self.state == "Idle":
-                self._hold(substate=0, resume_to="Idle")  # nothing moving: hold complete
-            elif self.state == "Jog":
-                self.state = "Idle"  # feed hold cancels a jog in GRBL 1.1
-        elif command == CYCLE_START:
-            # GRBL 1.1 only resumes a completed hold; a '~' during Hold:1 is dropped.
-            if self.state == "Hold" and self.substate == 0:
-                self.state, self.substate = self._resume_to, None
-        elif command == JOG_CANCEL and self.state == "Jog":
+        stopping = flags & {FEED_HOLD, JOG_CANCEL}
+        if FEED_HOLD in flags:
+            self._feed_hold()
+        if JOG_CANCEL in flags and self.state == "Jog":
             self.state = "Idle"
+        if CYCLE_START in flags and not stopping:
+            self._cycle_start()
         # Override and other extended bytes are recorded but otherwise ignored.
+
+    def _feed_hold(self) -> None:
+        if self.state == "Run":
+            self._hold(substate=1, resume_to="Run")  # decelerating
+        elif self.state == "Idle":
+            self._hold(substate=0, resume_to="Idle")  # nothing moving: hold complete
+        elif self.state == "Jog":
+            self.state = "Idle"  # feed hold cancels a jog in GRBL 1.1
+
+    def _cycle_start(self) -> None:
+        # GRBL 1.1 only resumes a completed hold; a '~' during Hold:1 is dropped.
+        if self.state == "Hold" and self.substate == 0:
+            self.state, self.substate = self._resume_to, None
+            if self._program_paused:  # M0 line finishes: its ok, then lines continue
+                self._program_paused = False
+                self._out.append("ok")
 
     def _hold(self, *, substate: int, resume_to: str) -> None:
         self.state, self.substate = "Hold", substate
@@ -304,6 +345,8 @@ class FakeGrbl(Transport):
         if text in _PROGRAM_PAUSE:
             # Simplified: real GRBL waits for the planner to empty before holding.
             self._hold(substate=0, resume_to="Idle")
+            self._program_paused = True
+            return []  # the ok comes on cycle start
         elif self.state == "Idle" and _AXIS_WORD.search(text):
             self.state = "Run"
         return ["ok"]

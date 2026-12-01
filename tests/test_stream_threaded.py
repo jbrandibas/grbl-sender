@@ -9,13 +9,14 @@ from contextlib import contextmanager
 import pytest
 
 from grbl_sender.core.gcode import CleanLine
-from grbl_sender.core.protocol import FEED_HOLD, SOFT_RESET
+from grbl_sender.core.protocol import CYCLE_START, FEED_HOLD, SOFT_RESET
 from grbl_sender.core.streamer import (
     AlarmAbort,
     Fault,
     Finished,
     LineError,
     MachineHold,
+    MachineResume,
     Progress,
     Stopped,
     Streamer,
@@ -72,7 +73,7 @@ def test_pause_and_resume():
         worker.send("start")
         worker.wait_for(lambda e: isinstance(e, Progress) and e.lines_acked >= 20)
         worker.send("pause")
-        worker.wait_until(lambda: (worker.machine.state, worker.machine.substate) == ("Hold", 0))
+        worker.wait_until(lambda: worker.streamer.can_resume)
         acked = worker.streamer.lines_acked
         worker.wait_until(lambda: worker.streamer.bytes_in_flight == 0)
         assert worker.streamer.lines_sent == worker.streamer.lines_acked >= acked
@@ -129,7 +130,7 @@ def test_error_mid_stream_pauses_with_line_number():
         error = worker.wait_for(is_(LineError))
         assert (error.line_no, error.code) == (50, 33)
         worker.wait_until(lambda: worker.streamer.state is StreamState.PAUSED_ON_ERROR)
-        worker.wait_until(lambda: (worker.machine.state, worker.machine.substate) == ("Hold", 0))
+        worker.wait_until(lambda: worker.streamer.can_resume)
         worker.send("resume")
         worker.wait_for(is_(Finished))
 
@@ -155,8 +156,12 @@ def test_resume_too_early_is_refused_then_works():
         worker.send("pause")
         worker.wait_until(lambda: worker.machine.substate == 1)
         worker.send("resume")
-        assert "Hold:1" in str(worker.wait_for(is_(StreamRefused)))
-        worker.wait_until(lambda: worker.machine.substate == 0)
+        # Refused either as "no fresh report yet" or "still stopping (Hold:1)", by timing.
+        worker.wait_for(is_(StreamRefused))
+        assert worker.streamer.state is StreamState.PAUSED
+        with tf.locked() as fake:
+            assert CYCLE_START not in fake.realtime_received
+        worker.wait_until(lambda: worker.streamer.can_resume)
         worker.send("resume")
         worker.wait_for(is_(Finished))
 
@@ -181,3 +186,16 @@ def test_unplug_mid_stream_faults_the_stream():
         fault = worker.wait_for(is_(Fault))
         assert "connection lost" in fault.reason
         assert worker.streamer.state is StreamState.FAULTED
+
+
+def test_resume_button_after_m0_continues_the_stream():
+    lines = [CleanLine(1, "G1X1F500"), CleanLine(2, "M0"), *motion_program(30)[2:]]
+    with running(lines) as (worker, tf):
+        worker.send("start")
+        worker.wait_for(is_(MachineHold))
+        with tf.locked() as fake:
+            fake.press_resume()
+        worker.wait_for(is_(MachineResume))
+        worker.wait_for(is_(Finished))
+        with tf.locked() as fake:
+            assert CYCLE_START not in fake.realtime_received

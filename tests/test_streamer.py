@@ -25,11 +25,13 @@ from grbl_sender.core.streamer import (
     Finished,
     LineError,
     MachineHold,
+    MachineResume,
     Progress,
     Stopped,
     Streamer,
     StreamRefused,
     StreamState,
+    _is_program_pause,
 )
 from tests.fake_grbl import WELCOME, FakeGrbl
 
@@ -85,7 +87,7 @@ class Rig:
 
     def do(self, command):
         method = getattr(self.streamer, command)
-        self.events += method(self.model.state) if command == "resume" else method()
+        self.events += method()
         self.drain()
 
     def polls(self, n):
@@ -98,9 +100,10 @@ class Rig:
         self.polls(3)
 
     def settle_and_resume(self):
-        """Wait for the hold to complete (Hold:0 reported), then resume."""
+        """Let the hold complete, poll until the streamer has a fresh Hold:0, resume."""
         self.fake.complete_motion()
-        self.poll()
+        self.polls(2)  # the first report after the hold is skipped
+        assert self.streamer.can_resume
         self.do("resume")
 
     def of_type(self, kind):
@@ -218,7 +221,7 @@ class TestBufferAccounting:
         rig.start()
         before = rig.streamer.bytes_in_flight
         rig.do("pause")
-        rig.poll()
+        rig.polls(2)
         rig.do("resume")
         assert rig.streamer.bytes_in_flight == before == 127
         assert rig.fake.rx_bytes_used == 127  # the fake would raise if realtime counted
@@ -317,10 +320,10 @@ class TestPauseResume:
         rig.start()
         rig.step()
         rig.do("pause")
-        rig.poll()  # Hold:1
+        rig.polls(2)  # first report skipped; second is a fresh Hold:1
         received = len(rig.fake.realtime_received)
         with pytest.raises(StreamRefused, match="Hold:1"):
-            rig.streamer.resume(rig.model.state)
+            rig.streamer.resume()
         assert rig.state is StreamState.PAUSED
         assert CYCLE_START not in rig.fake.realtime_received[received:]
 
@@ -328,7 +331,7 @@ class TestPauseResume:
         rig = Rig(motion_program(40, length=20))
         rig.start()
         rig.do("pause")  # nothing moving yet: Hold:0 at once
-        rig.poll()
+        rig.polls(2)
         rig.do("resume")
         assert rig.state is StreamState.RUNNING
 
@@ -349,7 +352,7 @@ class TestPauseResume:
         rig = Rig(program("G21"))
         rig.start()
         with pytest.raises(StreamRefused):
-            rig.streamer.resume(rig.model.state)
+            rig.streamer.resume()
 
 
 class TestMachineHold:
@@ -379,16 +382,32 @@ class TestMachineHold:
         assert rig.state is StreamState.RUNNING
 
     def test_machine_hold_while_finishing(self):
-        rig = Rig(program("G1X1F500", "M0"))
+        rig = Rig(motion_program(2))
         rig.start()
         rig.process()
         assert rig.state is StreamState.FINISHING
-        rig.polls(3)
-        assert rig.state is StreamState.PAUSED
-        rig.do("resume")  # '~': skip one report, then two Idle reports
+        rig.fake.press_pause()  # control box Pause while the last moves run
         rig.polls(2)
+        assert rig.state is StreamState.PAUSED
+        rig.settle_and_resume()
+        assert rig.state is StreamState.FINISHING
+        rig.fake.complete_motion()
+        rig.polls(2)  # '~' sent: skip one report, then two Idle reports
         assert rig.state is StreamState.FINISHING
         rig.poll()
+        assert rig.state is StreamState.DONE
+
+    def test_m0_ok_arrives_only_after_resume(self):
+        rig = Rig(program("G1X1F500", "M0"))
+        rig.start()
+        rig.process()
+        assert rig.state is StreamState.RUNNING  # M0 still in flight: no ok yet
+        rig.polls(2)
+        assert rig.state is StreamState.PAUSED
+        rig.do("resume")
+        assert rig.streamer.lines_acked == 2
+        assert rig.state is StreamState.FINISHING
+        rig.polls(3)
         assert rig.state is StreamState.DONE
 
 
@@ -720,7 +739,7 @@ class TestFaults:
         rig.fake.inject(WELCOME)
         rig.drain()
         assert rig.state is StreamState.FAULTED
-        assert "reset unexpectedly" in rig.of_type(Fault)[0].reason
+        assert rig.of_type(Fault)[0].reason == "controller was reset; re-home before continuing"
 
     def test_unmatched_ok_faults_and_holds(self):
         rig = Rig(program("G21"))
@@ -756,3 +775,228 @@ class TestFaults:
         rig.drain()
         assert rig.streamer.handle(Ok()) == []
         assert rig.streamer.handle(parse_line(WELCOME)) == []
+
+
+STALE_HOLD0 = "<Hold:0|MPos:0.000,0.000,0.000>"
+
+
+class TestFreshReportsForResume:
+    def test_resume_refused_until_a_fresh_report_after_pause(self):
+        # Pause, resume, then pause again quickly. The last report says Hold:0 from the
+        # first pause, but it predates the second '!', so it must not allow a resume.
+        rig = Rig(motion_program(40, length=20))
+        rig.start()
+        rig.do("pause")
+        rig.polls(2)
+        rig.do("resume")
+        rig.step()  # moving again
+        rig.do("pause")  # Hold:1
+        assert rig.model.state.state == "Hold" and rig.model.state.substate == 0  # stale
+        with pytest.raises(StreamRefused, match="no status report since the hold"):
+            rig.streamer.resume()
+        rig.poll()  # first report after '!': skipped
+        assert not rig.streamer.can_resume
+        rig.poll()  # fresh Hold:1
+        with pytest.raises(StreamRefused, match="Hold:1"):
+            rig.streamer.resume()
+        rig.fake.complete_motion()
+        rig.poll()
+        assert rig.streamer.can_resume
+
+    def test_stale_hold_after_operator_resume_does_not_raise_machine_hold(self):
+        rig = Rig(motion_program(40, length=20))
+        rig.start()
+        rig.step()
+        rig.do("pause")
+        rig.fake.inject(STALE_HOLD0)  # in transit when '~' goes out (wire order)
+        rig.settle_and_resume()
+        rig.step()
+        rig.polls(2)  # Run
+        assert rig.of_type(MachineHold) == []
+        assert rig.state is StreamState.RUNNING
+
+    def test_stale_hold_ahead_of_stop_reply_does_not_reset_during_motion(self):
+        # Wire order: the stale report arrives first, then the reply to stop's own '?'
+        # (which GRBL prints before applying the hold, so it still says Run).
+        rig = Rig(motion_program(40, length=20))
+        rig.start()
+        rig.step()
+        rig.fake.inject(STALE_HOLD0)
+        rig.do("stop")
+        rig.poll()  # Hold:1
+        assert rig.resets_sent == 0
+        rig.fake.complete_motion()
+        rig.polls(2)
+        assert rig.resets_sent == 1
+        assert rig.fake.state == "Idle"  # no ALARM:3
+
+
+class TestControlBoxButtons:
+    def test_pause_button_pauses_the_stream(self):
+        rig = Rig(motion_program(40, length=20))
+        rig.start()
+        rig.step()
+        rig.fake.press_pause()
+        rig.polls(2)
+        assert rig.state is StreamState.PAUSED
+        assert len(rig.of_type(MachineHold)) == 1
+        assert FEED_HOLD not in rig.fake.realtime_received  # the stream sent no hold
+        sent = rig.streamer.lines_sent
+        rig.process()
+        assert rig.streamer.lines_sent == sent
+
+    def test_resume_button_after_m0_continues_the_stream(self):
+        rig = Rig(program("G1X1F500", "M0", "G1X2", "G1X3"))
+        rig.start()
+        rig.process()
+        rig.polls(2)
+        assert rig.state is StreamState.PAUSED
+        rig.fake.press_resume()
+        rig.step()  # G1X2 now processed: Run
+        rig.polls(2)
+        assert rig.state is StreamState.RUNNING
+        assert len(rig.of_type(MachineResume)) == 1
+        assert CYCLE_START not in rig.fake.realtime_received
+        rig.process()
+        rig.finish_motion()
+        assert rig.state is StreamState.DONE
+
+    def test_resume_button_feeds_more_lines(self):
+        rig = Rig(motion_program(60, length=20))
+        rig.start()
+        rig.step()
+        rig.do("pause")
+        rig.process()  # buffer drains while held
+        sent = rig.streamer.lines_sent
+        rig.fake.complete_motion()
+        rig.fake.press_resume()
+        rig.polls(3)  # skip one after our '!', then two Run reports
+        assert rig.state is StreamState.RUNNING
+        assert rig.streamer.lines_sent > sent
+
+    def test_resume_button_while_paused_on_error(self):
+        rig = Rig(program("G1X1F500", "G99", "G1X2", "G1X3"))
+        rig.fake.scripted_errors["G99"] = 20
+        rig.start()
+        rig.process()
+        assert rig.state is StreamState.PAUSED_ON_ERROR
+        rig.fake.complete_motion()
+        rig.fake.press_resume()
+        rig.polls(3)
+        assert rig.state in (StreamState.RUNNING, StreamState.FINISHING)
+        assert len(rig.of_type(MachineResume)) == 1
+
+    def test_single_run_report_does_not_resume(self):
+        rig = Rig(motion_program(40, length=20))
+        rig.start()
+        rig.do("pause")
+        rig.polls(2)
+        rig.fake.inject("<Run|MPos:0.000,0.000,0.000>")
+        rig.drain()
+        rig.poll()  # Hold:0 again
+        assert rig.state is StreamState.PAUSED
+
+    def test_resume_refusal_explains_machine_already_moving(self):
+        rig = Rig(motion_program(40, length=20))
+        rig.start()
+        rig.step()
+        rig.fake.press_pause()
+        rig.fake.complete_motion()
+        rig.polls(2)
+        assert rig.state is StreamState.PAUSED
+        rig.fake.press_resume()
+        rig.poll()  # one Run report: not yet confirmed
+        assert rig.state is StreamState.PAUSED
+        with pytest.raises(StreamRefused, match="control box"):
+            rig.streamer.resume()
+
+    def test_stop_from_machine_hold(self):
+        rig = Rig(program("G1X1F500", "M0", "G1X2"))
+        rig.start()
+        rig.process()
+        rig.polls(2)
+        assert rig.state is StreamState.PAUSED
+        rig.do("stop")
+        rig.polls(2)
+        assert rig.state is StreamState.STOPPED
+        (stopped,) = rig.of_type(Stopped)
+        assert not stopped.forced
+        assert rig.fake.state == "Idle"
+
+    def test_reset_button_while_moving_aborts_with_alarm(self):
+        rig = Rig(motion_program(40, length=20))
+        rig.start()
+        rig.step()
+        rig.fake.press_reset()
+        rig.drain()
+        assert rig.state is StreamState.ALARMED
+        assert rig.of_type(AlarmAbort)[0].code == 3
+
+    def test_reset_button_while_held_faults_with_rehome(self):
+        rig = Rig(motion_program(40, length=20))
+        rig.start()
+        rig.do("pause")  # Hold:0 at once: a reset now raises no alarm
+        rig.fake.press_reset()
+        rig.drain()
+        assert rig.state is StreamState.FAULTED
+        assert "re-home" in rig.of_type(Fault)[0].reason
+
+
+class TestUnexpectedWelcome:
+    @pytest.mark.parametrize("setup", ["running", "paused", "finishing", "stopping_hold"])
+    def test_any_welcome_we_did_not_cause_faults(self, setup):
+        rig = Rig(motion_program(5))
+        rig.start()
+        if setup == "paused":
+            rig.do("pause")
+        elif setup == "finishing":
+            rig.process()
+        elif setup == "stopping_hold":
+            rig.step()
+            rig.do("stop")
+        rig.fake.inject(WELCOME)
+        rig.drain()
+        assert rig.state is StreamState.FAULTED
+        assert rig.of_type(Fault)[-1].reason == "controller was reset; re-home before continuing"
+        assert rig.of_type(Stopped) == []
+
+    def test_welcome_after_our_reset_is_a_clean_stop(self):
+        rig = Rig(motion_program(5))
+        rig.start()
+        rig.do("stop")
+        rig.polls(2)
+        assert rig.of_type(Stopped)[0].message.startswith("Stopped. Motion had stopped")
+
+
+class TestProgramPauseDetection:
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("M0", True),
+            ("M00", True),
+            ("G0Z5M0", True),
+            ("M1", False),
+            ("M03", False),
+            ("M30", False),
+            ("M5", False),
+            ("G1X10", False),
+        ],
+    )
+    def test_is_program_pause(self, text, expected):
+        assert _is_program_pause(text) is expected
+
+    def test_m0_ok_while_paused_means_resumed_even_without_run_reports(self):
+        # Control box Resume, and the last moves finish before any Run report is seen.
+        rig = Rig(program("G1X1F500", "M0", "G1X2"))
+        rig.start()
+        rig.process()
+        rig.polls(2)
+        assert rig.state is StreamState.PAUSED
+        rig.fake.press_resume()  # M0's ok arrives now
+        rig.drain()
+        assert len(rig.of_type(MachineResume)) == 1
+        assert rig.state is StreamState.RUNNING
+        rig.process()
+        rig.fake.complete_motion()
+        rig.polls(2)
+        assert rig.state is StreamState.DONE

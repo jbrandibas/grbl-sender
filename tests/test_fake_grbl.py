@@ -231,14 +231,72 @@ class TestStates:
         assert (grbl.state, grbl.substate) == ("Run", None)
 
     def test_resume_from_idle_hold_returns_to_idle(self, grbl):
-        grbl.write(FEED_HOLD + CYCLE_START)
+        grbl.write(FEED_HOLD)
+        grbl.write(CYCLE_START)
         assert (grbl.state, grbl.substate) == ("Idle", None)
 
+    def test_status_in_same_pass_shows_state_before_hold(self, grbl):
+        # GRBL 1.1 prints the report before applying the hold (HARDWARE-CHECKS #22)
+        send(grbl, "G1X10F500")
+        grbl.write(FEED_HOLD + STATUS_QUERY)
+        assert parse_line(grbl.read_all()[-1]).state == "Run"
+        assert (grbl.state, grbl.substate) == ("Hold", 1)
+
+    def test_cycle_start_dropped_when_hold_in_same_pass(self, grbl):
+        grbl.write(FEED_HOLD)
+        grbl.write(CYCLE_START + FEED_HOLD)
+        assert (grbl.state, grbl.substate) == ("Hold", 0)
+
+    def test_reset_in_a_write_drops_the_other_realtime_bytes(self, grbl):
+        grbl.write(FEED_HOLD + SOFT_RESET + STATUS_QUERY)
+        assert grbl.read_all() == [
+            WELCOME,
+            "<Idle|MPos:0.000,0.000,0.000|FS:0,0|WCO:0.000,0.000,0.000>",
+        ]
+
+    def test_pause_button(self, grbl):
+        send(grbl, "G1X10F500")
+        grbl.press_pause()
+        assert (grbl.state, grbl.substate) == ("Hold", 1)
+        assert grbl.realtime_received == []
+
+    def test_resume_button(self, grbl):
+        send(grbl, "M0")
+        grbl.press_resume()
+        assert grbl.state == "Idle"
+        assert grbl.read_all() == ["ok"]
+        assert grbl.realtime_received == []
+
+    def test_reset_button_during_motion_alarms(self, grbl):
+        send(grbl, "G1X10F500")
+        grbl.press_reset()
+        assert grbl.read_all()[:2] == ["ALARM:3", WELCOME]
+
+    def test_reset_button_when_idle_just_reboots(self, grbl):
+        grbl.press_reset()
+        assert grbl.read_all() == [WELCOME]
+        assert grbl.state == "Idle"
+
     def test_program_pause_holds_until_cycle_start(self, grbl):
-        assert send(grbl, "M0") == ["ok"]
+        assert send(grbl, "M0") == []  # the ok waits for the resume
         assert (grbl.state, grbl.substate) == ("Hold", 0)
         grbl.write(CYCLE_START)
         assert grbl.state == "Idle"
+        assert grbl.read_all() == ["ok"]
+
+    def test_optional_stop_m1_is_ignored(self, grbl):
+        assert send(grbl, "M1") == ["ok"]
+        assert grbl.state == "Idle"
+
+    def test_lines_after_program_pause_wait_for_resume(self, grbl):
+        grbl.write(b"M0\nG1X5F500\n")
+        grbl.process_all()
+        assert grbl.received_lines == ["M0"]
+        grbl.write(CYCLE_START)
+        grbl.process_all()
+        assert grbl.received_lines == ["M0", "G1X5F500"]
+        assert grbl.read_all() == ["ok", "ok"]
+        assert grbl.state == "Run"
 
     def test_feed_hold_when_idle_goes_straight_to_hold_complete(self, grbl):
         # GRBL 1.1 protocol.c: Idle + feed hold sets SUSPEND_HOLD_COMPLETE (HARDWARE-CHECKS #19)

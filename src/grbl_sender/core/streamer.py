@@ -12,7 +12,8 @@ fails, and the command methods (``start``, ``pause``, ``resume``, ``stop``) when
 operator asks. Every method returns a list of events for the worker to forward to the UI.
 
 Fresh status reports: a report GRBL sent before it received our latest ``!`` or ``~`` can
-still be in transit. Status-driven decisions therefore only count reports received after
+still be in transit, and GRBL prints a report requested in the same pass as a hold before
+applying the hold. Status-driven decisions therefore only count reports received after
 that command, skip the first of those, and need two matching reports in a row.
 
 Stop sequence (spec: feed hold, then soft reset once motion stops):
@@ -22,9 +23,20 @@ Stop sequence (spec: feed hold, then soft reset once motion stops):
 3. If that doesn't happen within ``hold_timeout``, send ``0x18`` anyway: a held machine
    still has its spindle running, and a reset stops everything. Position may then be
    lost (``ALARM:3``) and the operator is told to re-home.
-4. The welcome line confirms the reset.
+4. The welcome line confirms the reset. Any other welcome line, at any point in a
+   stream, is a reset we didn't cause (Reset button, power blip, USB) and faults the
+   stream with "re-home before continuing".
+
+Pause and resume, including the control box's own Pause and Resume buttons:
+- ``resume()`` needs a fresh report showing ``Hold:0`` or Idle; GRBL drops a ``~`` sent
+  earlier. ``can_resume`` tells the UI when to enable Resume.
+- Two fresh ``Hold`` reports while sending (M0, or the Pause button) pause the stream
+  (``MachineHold``). Two fresh ``Run`` reports while paused (the Resume button) resume
+  it (``MachineResume``), as does the ``ok`` for an ``M0``, which GRBL only sends once
+  the hold is released.
 """
 
+import re
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
@@ -52,12 +64,13 @@ DEFAULT_RX_BUFFER_SIZE = 127
 DEFAULT_HOLD_TIMEOUT = 5.0
 DEFAULT_RESET_TIMEOUT = 5.0
 CONSECUTIVE_REPORTS = 2  # matching fresh reports needed before acting on machine state
+_M_WORD = re.compile(r"M(\d+(?:\.\d*)?)")
 
 
 class StreamState(Enum):
     READY = auto()
     RUNNING = auto()
-    PAUSED = auto()  # by the operator, or by the machine itself (M0/M1, hold button)
+    PAUSED = auto()  # by the operator, or by the machine (M0, control box Pause)
     PAUSED_ON_ERROR = auto()
     FINISHING = auto()  # every line acknowledged, machine still running the planner
     STOPPING_HOLD = auto()  # feed hold sent, waiting for motion to stop
@@ -81,6 +94,7 @@ _STOPPABLE = frozenset(
 )
 _STOPPING = frozenset({StreamState.STOPPING_HOLD, StreamState.STOPPING_RESET})
 _FEEDING_OR_FINISHING = frozenset({StreamState.RUNNING, StreamState.FINISHING})
+_PAUSED = frozenset({StreamState.PAUSED, StreamState.PAUSED_ON_ERROR})
 
 
 class StreamRefused(Exception):
@@ -111,7 +125,15 @@ class AlarmAbort:
 
 @dataclass(frozen=True, slots=True)
 class MachineHold:
-    """The machine held itself (M0/M1 in the file, or a hold button). Resume continues."""
+    """The machine is holding and the stream paused itself to match. Resume continues."""
+
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class MachineResume:
+    """The machine resumed on its own (the control box's Resume button) and the stream
+    went back to sending lines."""
 
     message: str
 
@@ -133,7 +155,9 @@ class Fault:
     reason: str
 
 
-StreamEvent = Progress | LineError | AlarmAbort | MachineHold | Finished | Stopped | Fault
+StreamEvent = (
+    Progress | LineError | AlarmAbort | MachineHold | MachineResume | Finished | Stopped | Fault
+)
 
 _STOPPED_CLEAN = "Stopped. Motion had stopped before the reset; position is kept."
 _STOPPED_FORCED = (
@@ -142,9 +166,11 @@ _STOPPED_FORCED = (
 )
 _STOPPED_BY_ALARM = "Stopped by an alarm during the stop sequence: {message}"
 _MACHINE_HOLD = (
-    "The machine paused itself (M0/M1 in the file, or a feed hold from the machine). "
-    "Resume to continue."
+    "The machine is holding, so the stream has paused. Usual causes: M0 in the file, "
+    "or the Pause button on the control box. Resume to continue."
 )
+_MACHINE_RESUME = "The machine resumed from the control box; streaming continues."
+_CONTROLLER_RESET = "controller was reset; re-home before continuing"
 
 
 @dataclass(slots=True)
@@ -187,6 +213,7 @@ class Streamer:
         self._forced_reset = False
         # Fresh-report tracking (see module docstring).
         self._reports_since_command = 0
+        self._last_fresh: Status | None = None  # newest report counted as fresh
         self._streak = 0
         self._streak_verdict: str | None = None
 
@@ -195,6 +222,11 @@ class Streamer:
     @property
     def state(self) -> StreamState:
         return self._state
+
+    @property
+    def can_resume(self) -> bool:
+        """True when ``resume()`` would be accepted. The UI enables Resume on this."""
+        return self._state in _PAUSED and _resume_refusal(self._last_fresh) is None
 
     @property
     def is_active(self) -> bool:
@@ -263,24 +295,20 @@ class Streamer:
             self._set_state(StreamState.PAUSED)
         return events
 
-    def resume(self, machine: MachineState) -> list[StreamEvent]:
-        """Resume a paused stream. GRBL drops a cycle start until the hold is complete,
-        so this is refused while the machine is still decelerating (``Hold:1``)."""
-        if self._state not in (StreamState.PAUSED, StreamState.PAUSED_ON_ERROR):
+    def resume(self) -> list[StreamEvent]:
+        """Resume a paused stream.
+
+        GRBL drops a cycle start until the hold is complete, so this needs a fresh status
+        report (received after our latest ``!``, first one skipped) showing ``Hold:0`` or
+        Idle. The worker's machine snapshot is not used: it can predate the pause.
+        """
+        if self._state not in _PAUSED:
             raise StreamRefused(f"cannot resume while {self._state.name.lower()}")
-        if not _hold_complete(machine):
-            raise StreamRefused(
-                f"machine is still stopping (state: {_describe(machine)}); "
-                "resume once it reports Hold:0"
-            )
+        if refusal := _resume_refusal(self._last_fresh):
+            raise StreamRefused(refusal)
         events: list[StreamEvent] = []
-        if not self._send_command(CYCLE_START, events):
-            return events
-        if self._acked == len(self._program):
-            self._set_state(StreamState.FINISHING)
-        else:
-            self._set_state(StreamState.RUNNING)
-            events += self.pump()
+        if self._send_command(CYCLE_START, events):
+            events += self._continue_feeding()
         return events
 
     def stop(self) -> list[StreamEvent]:
@@ -338,9 +366,15 @@ class Streamer:
         return []
 
     def _on_ok(self) -> list[StreamEvent]:
-        if self._pop() is None:
+        entry = self._pop()
+        if entry is None:
             return self._unmatched_reply()
         events: list[StreamEvent] = [self._progress()]
+        if self._state in _PAUSED and _is_program_pause(entry.line.text):
+            # GRBL only acknowledges an M0 once the hold is released, so this ok means
+            # the control box resumed it, even if the moves ended before a Run report.
+            events.append(MachineResume(_MACHINE_RESUME))
+            return events + self._continue_feeding()
         if self._state is StreamState.RUNNING:
             if self._acked == len(self._program):
                 self._set_state(StreamState.FINISHING)
@@ -376,16 +410,18 @@ class Streamer:
 
     def _on_welcome(self) -> list[StreamEvent]:
         self._clear_in_flight()
-        if self._state in _STOPPING:
+        if self._state is StreamState.STOPPING_RESET:  # the reset we sent
             self._finish(StreamState.STOPPED)
             message = _STOPPED_FORCED if self._forced_reset else _STOPPED_CLEAN
             return [Stopped(self._forced_reset, None, message)]
-        return [self._fault("controller reset unexpectedly; stream aborted", hold=False)]
+        # Any other welcome is a reset we didn't cause: Reset button, power blip, USB.
+        return [self._fault(_CONTROLLER_RESET, hold=False)]
 
     def _on_status(self, status: Status) -> list[StreamEvent]:
         self._reports_since_command += 1
         if self._reports_since_command < 2:
             return []  # may have been sent before our latest '!' or '~' arrived
+        self._last_fresh = status
         verdict = self._classify(status)
         if not self._confirmed(verdict):
             return []
@@ -396,6 +432,9 @@ class Streamer:
             case "held":
                 self._set_state(StreamState.PAUSED)
                 events.append(MachineHold(_MACHINE_HOLD))
+            case "resumed":
+                events.append(MachineResume(_MACHINE_RESUME))
+                events += self._continue_feeding()
             case "done":
                 self._finish(StreamState.DONE)
                 events.append(Finished())
@@ -411,7 +450,17 @@ class Streamer:
             return "held"
         if self._state is StreamState.FINISHING and status.state == "Idle":
             return "done"
+        if self._state in _PAUSED and status.state == "Run":
+            return "resumed"
         return None
+
+    def _continue_feeding(self) -> list[StreamEvent]:
+        """After a resume (ours or the control box's): back to sending, or finishing."""
+        if self._acked == len(self._program):
+            self._set_state(StreamState.FINISHING)
+            return []
+        self._set_state(StreamState.RUNNING)
+        return self.pump()
 
     def _confirmed(self, verdict: str | None) -> bool:
         """Count consecutive fresh reports with the same verdict; True once enough."""
@@ -479,6 +528,7 @@ class Streamer:
         if not self._write(data, events):
             return False
         self._reports_since_command = 0
+        self._last_fresh = None
         self._streak, self._streak_verdict = 0, None
         return True
 
@@ -517,11 +567,23 @@ def _where(line: CleanLine) -> tuple[int, str]:
     return line.line_no, line.text
 
 
-def _hold_complete(machine: MachineState) -> bool:
-    return (machine.state == "Hold" and machine.substate == 0) or machine.state == "Idle"
+def _is_program_pause(text: str) -> bool:
+    """True if a cleaned line contains M0 (M00). GRBL 1.1 ignores M1 (optional stop)."""
+    return any(float(match.group(1)) == 0 for match in _M_WORD.finditer(text))
 
 
-def _describe(machine: MachineState) -> str:
-    if machine.substate is None:
-        return str(machine.state)
-    return f"{machine.state}:{machine.substate}"
+def _resume_refusal(status: Status | None) -> str | None:
+    """Why a resume can't be sent yet, judged on the newest fresh report; None if it can."""
+    if status is None:
+        return "no status report since the hold yet; try again in a moment"
+    if (status.state == "Hold" and status.substate == 0) or status.state == "Idle":
+        return None
+    described = status.state if status.substate is None else f"{status.state}:{status.substate}"
+    if status.state == "Hold":
+        return f"machine is still stopping ({described}); resume once it reports Hold:0"
+    if status.state in ("Run", "Jog"):
+        return (
+            f"machine is already moving ({described}), probably resumed from the control "
+            "box; the stream continues on its own once that is confirmed"
+        )
+    return f"cannot resume while the machine is in {described}"

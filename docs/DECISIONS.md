@@ -265,3 +265,44 @@ Stop resets on two consecutive `Hold:0` reports, or two consecutive `Idle` repor
 - **No detection of a stalled stream** (a lost or garbled `ok`). It fails safe, since the machine just stops being fed, but nothing tells the operator yet. A later slice adds a stall warning.
 - **Safety door:** `_motion_stopped` doesn't treat `Door` as stopped, so a Stop during a door event always ends in the forced reset. Door handling is outside the MVP.
 - **The threaded fake can report Idle mid-stream** when its RX buffer is briefly empty. It's only a test tool, and the two-report rule covers that case.
+
+## 2026-12-01: Second review of Stop, resume and machine holds
+
+A second fresh review, limited to Stop, resume and pause, found the problems below. Joe confirmed his control box has physical Reset, Resume and Pause buttons, so all three are treated as real inputs. Where these conflict with earlier entries, these win.
+
+### Any welcome line we didn't cause faults the stream
+
+**Decision:** A welcome line only confirms a stop when it follows the reset the streamer sent (`STOPPING_RESET`). A welcome at any other point in a stream, including while waiting for `Hold:0` during Stop, faults the stream with "controller was reset; re-home before continuing". Joe's call.
+
+**Why:** Before, a welcome during the hold wait was reported as a clean stop with "position is kept", even though the streamer never sent a reset. The Reset button, a power blip or a USB glitch can all cause one. A reset during motion loses position, and after a power-up the machine may boot into Alarm.
+
+### Resume is judged on the streamer's own fresh report, not the worker's snapshot
+
+**Decision:**
+- `resume()` no longer takes the machine state. It refuses until a fresh report has arrived since the streamer's latest `!` (with the first one skipped, as everywhere else) and that report shows `Hold:0` or Idle.
+- `can_resume` tells the UI when to enable Resume.
+- Refusal messages say why: no report yet, still stopping (`Hold:1`), or already moving because the control box resumed it.
+
+**Why:** The snapshot could predate the latest pause. With a quick pause–resume–pause, a `Hold:0` from the first pause let a `~` go out during `Hold:1`, where GRBL drops it. This supersedes `resume(machine)` from "Resume only once the hold is complete". The cost is up to two poll intervals (about 400 ms) before Resume is allowed.
+
+### The control box's Resume button resumes the stream
+
+**Decision:** While the stream is paused (`PAUSED` or `PAUSED_ON_ERROR`), it goes back to sending lines and emits `MachineResume` when either of these happens:
+- two fresh `Run` reports arrive; or
+- the `ok` for an `M0` line arrives. GRBL only sends that `ok` once the hold is released, and this catches a resume even when the remaining moves finish before a `Run` report is seen.
+
+Joe's call.
+
+**Why:** Otherwise, after the Resume button GRBL runs out its buffer and stops mid-job with the spindle on, while the stream waits.
+
+**Not done:** Idle while paused is **not** treated as a resume. If HARDWARE-CHECKS #19 turned out wrong (a hold while Idle stays Idle), that rule would restart a job the operator had just paused. After a Pause button and then a Resume button, if the moves finish before two `Run` reports, the stream stays paused with the machine Idle. Resume on screen is allowed in that state and continues the job.
+
+### Fake: real-time passes, M0 holds inside the line, M1 ignored
+
+**Decision:**
+- Real-time bytes in one `write` form one pass of GRBL's real-time loop. In that pass the status report is printed **before** a hold or resume is applied, and a `~` is dropped if a `!` or jog cancel is in the same pass. A soft reset acts at once and drops the rest.
+- `M0` holds inside its own line's processing. Its `ok`, and every later line, wait until a cycle start.
+- `M1` (optional stop) is ignored. Only `M0` pauses. The machine-hold message now names `M0` only.
+- `press_pause()`, `press_resume()` and `press_reset()` act like the control box buttons and are not recorded as bytes the sender sent.
+
+**Why:** All of this comes from reading GRBL 1.1's `protocol.c` and `gcode.c`, not from the machine (HARDWARE-CHECKS #22–#25). The earlier fake answered a `!?` with the hold already applied, and it acknowledged `M0` straight away. So the tests never saw reports in the order they really arrive, and a Resume-button test exposed the missing `M0`-`ok` signal.

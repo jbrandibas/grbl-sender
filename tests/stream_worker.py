@@ -119,8 +119,8 @@ class StreamWorker:
             except queue.Empty:
                 return
             try:
-                if command in ("start", "resume"):
-                    self._emit(getattr(self.streamer, command)(self._machine))
+                if command == "start":
+                    self._emit(self.streamer.start(self._machine))
                 else:
                     self._emit(getattr(self.streamer, command)())
             except StreamRefused as exc:  # goes to the test as an event
