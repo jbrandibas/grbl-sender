@@ -16,6 +16,7 @@ DEFAULT_MAX_LINE_LENGTH = 79
 
 _BOM = "﻿"
 _PROGRAM_DELIMITER = "%"
+_SYSTEM_COMMAND = "$"  # $H, $X, $RST, $SLP, $C... can reset or lock GRBL mid-stream
 
 
 class GCodeError(ValueError):
@@ -107,6 +108,13 @@ def clean_program(
             text = clean_line(raw)
         except GCodeError as exc:
             raise GCodeError(exc.reason, line_no, raw) from None
+        if text.startswith(_SYSTEM_COMMAND):
+            raise GCodeError(
+                f"'{text}' is a GRBL system command; '$' commands are not allowed in a "
+                "streamed file",
+                line_no,
+                raw,
+            )
         if len(text) > max_line_length:
             raise GCodeError(
                 f"is {len(text)} characters after cleaning (max {max_line_length})",

@@ -137,3 +137,131 @@ Append-only. One entry per non-obvious choice.
 **Why:** Before this, `grbl_sender` could only be imported inside pytest, so `python -m grbl_sender.app` would have failed. `requirements.txt` stays the single command for a reproducible dev setup (as CLAUDE.md says), and the package metadata is correct if it's ever installed elsewhere.
 
 **Alternatives:** Pins only in pyproject with `pip install -e .[dev]`. Cleaner, but changes the setup command in CLAUDE.md and README.
+
+## 2026-12-01: Machine model and one table of allowed actions
+
+**Decision:** `core/machine.py` turns parsed responses into an immutable `MachineState` snapshot. `allowed_actions(state)` is the only place the spec's safety rules are encoded. An unknown state (no status report since the last boot) allows nothing except a soft reset. In Alarm after a hard or soft limit (`needs_reset`), only a soft reset is allowed, because a locked GRBL ignores `$X` and `$H`. `CRITICAL_ALARMS` moved to `grbl_codes.py` so the model and the fake share it.
+
+**Why:** The UI and the worker must refuse the same things. Immutable snapshots can be passed to the UI thread without locks.
+
+## 2026-12-01: Streamer is single-threaded, returns events, takes a clock
+
+**Decision:** `Streamer` never sleeps, never starts threads, and never blocks. The worker calls `handle()` for each response, `tick()` for timeouts, and `start/pause/resume/stop()` for commands. Each call returns a list of event objects. Time comes from an injected `clock`.
+
+**Why:** All the risky logic (buffer accounting, the stop sequence, error and alarm handling) can then be tested step by step, with no timing involved. The Qt worker only has to turn the events into signals.
+
+**Alternatives:** A streamer that owns its own thread. Harder to test, and the threading would be split between `core/` and `ui/`.
+
+## 2026-12-01: The worker loop is a test helper for now
+
+**Decision:** `tests/stream_worker.py` runs the read → parse → model → streamer loop on a thread, with a command queue and an event queue. The real worker (QThread, 200 ms status poll, 5 s welcome timeout) comes with the connection slice. Joe's call.
+
+**Alternatives:** A Qt-free `core/session.py` now. It would avoid writing the loop twice, but it belongs with the connection work.
+
+## 2026-12-01: `error:N` mid-stream holds the machine
+
+**Decision:** On `error:N` the streamer sends `!` and stops sending lines. It reports the source line number, the line, and the meaning. Later lines already in GRBL's buffer may also fail, and those errors are collected too. Resume (`~`) continues, skipping the bad line. Stop aborts. Joe's call.
+
+**Why:** GRBL carries on after an error. The lines after a bad line may depend on it (for example, a missing modal word), so up to 127 bytes of moves would run blind.
+
+**Alternatives:** Stop sending lines only. Simpler, but the machine keeps cutting through the buffered lines.
+
+## 2026-12-01: Stop sequence details
+
+**Decision:**
+1. `stop()` sends `!` then `?`, and stops sending lines.
+2. The **first** status report after that is ignored. Only later reports can trigger the reset.
+3. Reset (`0x18`) on `Hold:0`, or on `Idle` with no lines left in GRBL's buffer. `Idle` with lines still buffered does not trigger the reset.
+4. If neither arrives within `hold_timeout` (5 s), the reset is sent anyway. The `Stopped` event is marked `forced` and tells the operator to re-home. This was Joe's call: a held machine still has its spindle running, and a reset stops everything.
+5. The welcome line confirms the reset. No welcome within `reset_timeout` (5 s) faults the stream.
+
+**Why the first report is ignored:** a report GRBL sent before it got the `!` can still be on the wire. Acting on a stale `Idle` while lines are buffered could reset at the moment motion starts (`ALARM:3`). GRBL merges back-to-back `?`s into one report, so sending two doesn't help. This costs at most one poll interval (200 ms).
+
+**Why `Idle` needs an empty buffer:** with nothing left in GRBL's buffer, nothing can start moving, even if the report is stale.
+
+## 2026-12-01: A job is done after two Idle reports
+
+**Decision:** After the last `ok`, the stream is `FINISHING` (the machine is still running its planner). It becomes `DONE` after two Idle status reports in a row.
+
+**Why:** Same stale-report problem as the Stop sequence. An `ok` can be followed by a report sent just before motion started.
+
+## 2026-12-01: A reply with no line waiting faults the stream, except during Stop
+
+**Decision:** An `ok` or `error` with no line waiting means the byte count is out of sync. The streamer sends `!` and faults. During the stop sequence, such a reply is ignored instead.
+
+**Why:** A wrong byte count risks overflowing GRBL's buffer. During Stop, finishing the reset matters more than reporting the mismatch, and the reset clears the buffer anyway.
+
+## 2026-12-01: No automatic reset after a limit alarm
+
+**Decision:** On any `ALARM:N` the stream aborts and stops counting the lines it sent; it doesn't wait for replies to them. It never sends a reset itself. After alarm 1 or 2, the operator resets.
+
+**Why:** A hard limit means something hit the end of travel. The operator should look at the machine before anything clears the lock.
+
+## 2026-12-01: Fake goes to `Hold:0` on a feed hold while Idle
+
+**Decision:** In `FakeGrbl`, `!` while Idle now goes straight to `Hold:0`, and lines queued during that hold don't start motion. Before this change, the fake ignored it.
+
+**Why:** In GRBL 1.1's `protocol.c`, a feed hold while Idle sets `SUSPEND_HOLD_COMPLETE` and the state becomes `STATE_HOLD`. This is from reading the source, not from the machine (HARDWARE-CHECKS #19). The Stop sequence is safe either way. Only how fast it finishes changes.
+
+## 2026-12-01: Threaded wrapper for the fake
+
+**Decision:** `tests/threaded_fake.py` wraps `FakeGrbl` with a lock and a background thread that processes lines, slows down holds, and lets motion settle on timers. It processes **every line that is due** on each wake-up.
+
+**Why:** On Windows, a thread wait lasts about 15 ms however short the timeout. Processing one line per wake-up made 300 lines take 4 s, and `line_time` meant nothing. The deterministic tests in `test_streamer.py` stay the main check; the threaded tests only prove the pieces work together under real concurrency.
+
+## 2026-12-01: Slice 2 review fixes (supersede parts of the entries above)
+
+A fresh review of slice 2 found the problems below. The entries above stay as they were written; where they conflict with these, these win.
+
+### Two consecutive fresh reports before acting on machine state
+
+**Decision:** Every status-driven decision (reset during Stop, `DONE`, and the new machine-hold detection) uses the same rule:
+- Count only reports received after the streamer's latest `!` or `~`. Reports from before Stop's feed hold never count.
+- Skip the first of those.
+- Then require **two consecutive** reports that agree.
+
+Stop resets on two consecutive `Hold:0` reports, or two consecutive `Idle` reports with nothing left in GRBL's RX buffer. This supersedes "Stop sequence details", which acted on a single report. Joe's call.
+
+**Why:** The earlier claim that "Idle with nothing in GRBL's buffer is safe" was wrong. An empty RX buffer only means GRBL has acknowledged every line. Acknowledged moves can still be waiting in its planner. An old Idle report could therefore trigger a reset just as motion starts, giving `ALARM:3`. A pause–resume–stop done quickly could do the same with an old `Hold:0` report.
+
+**Remaining limit:** This is not airtight. If the worker falls far enough behind that three or more reports from before the hold are waiting to be read, the reset could still come too early. With a 200 ms poll, that means a backlog of about 400 ms or more. A complete fix would match each report to the `?` that asked for it, and GRBL merges back-to-back `?`s into one report, so that can't be done reliably. The 5 s forced reset still applies if reports stop arriving.
+
+### Resume only once the hold is complete
+
+**Decision:** `resume(machine)` refuses unless the machine reports `Hold:0` (or Idle). `FakeGrbl` now drops `~` during `Hold:1`. It resumes to Run if a hold interrupted motion, or to Idle if nothing was moving. The slice 1 test `test_resume_while_still_decelerating` was changed to match.
+
+**Why:** In GRBL 1.1's `protocol.c`, a cycle start only acts when the machine is Idle or the hold is complete. Before this change, a resume pressed too soon was silently lost while the stream reported "running". The old fake hid this. This is from the source, not the machine (HARDWARE-CHECKS #21).
+
+### Holds started by the machine pause the stream
+
+**Decision:** While running or finishing, two consecutive fresh `Hold` reports move the stream to `PAUSED` and emit `MachineHold`. Resume then works as normal. The fake models `M0`/`M1` as an immediate `Hold:0`.
+
+**Why:** `M0` in a Fusion or VCarve file, or a feed-hold button on the machine, otherwise left the stream stuck in "running" with no way to resume.
+
+### Losing the connection, and other writers during a stream
+
+**Decision:**
+- `Streamer.connection_lost(reason)` faults the stream without writing anything. The worker must call it whenever its own read or poll fails.
+- `Streamer.is_active` is True from start until a final state. While it is True, the worker must refuse every non-real-time line (console commands, jogs, zeroing). Real-time bytes stay allowed. This is enforced in the worker in the connection/UI slice.
+
+**Why:** A stream could stay "running" forever after an unplug. And any `ok` from a line the streamer didn't send frees room for a stream line that is still in GRBL's buffer, which can overflow it.
+
+### No `$` commands in streamed files
+
+**Decision:** `clean_program` rejects any line that starts with `$` after cleaning. The error names the line number and the raw line. `Streamer` also refuses any line that `clean_line` would change or reject, so a hand-built program can't bypass the cleaner. Joe's call.
+
+**Why:** Fusion and VCarve posts don't output `$` commands. Some of them reset or lock the controller (`$RST`, `$SLP`, `$C`, `$H`), and some never reply in a way the byte count expects.
+
+### Smaller model fixes
+
+**Decision:**
+- `MachineState.alarm_code` is renamed `last_alarm_code`, because it is deliberately kept after recovery.
+- Positions are only derived when WCO is known and has the same axis count. Otherwise the derived position is cleared, never left showing an old value.
+- The threaded fake's line timer starts at `open()`.
+
+### Deferred from the review
+
+- **`start()` trusts the snapshot it is given.** A snapshot taken just after a jog was sent can still say Idle. Ordering commands against status reports belongs to the real worker (connection slice).
+- **No detection of a stalled stream** (a lost or garbled `ok`). It fails safe, since the machine just stops being fed, but nothing tells the operator yet. A later slice adds a stall warning.
+- **Safety door:** `_motion_stopped` doesn't treat `Door` as stopped, so a Stop during a door event always ends in the forced reset. Door handling is outside the MVP.
+- **The threaded fake can report Idle mid-stream** when its RX buffer is briefly empty. It's only a test tool, and the two-report rule covers that case.

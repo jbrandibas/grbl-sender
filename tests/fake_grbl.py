@@ -14,7 +14,11 @@ What it simulates:
 - Real-time bytes handled immediately, never entering the RX buffer
 - State changes: Idle, Run, Hold, Jog, Alarm; feed hold, resume, jog cancel, soft reset
 - Feed hold decelerates: ``Hold:1`` until ``complete_motion()``, then ``Hold:0``.
-  A soft reset during ``Hold:1`` is a reset during motion (``ALARM:3``)
+  A soft reset during ``Hold:1`` is a reset during motion (``ALARM:3``). A feed hold
+  while Idle goes straight to ``Hold:0``. A cycle start (``~``) only resumes ``Hold:0``;
+  during ``Hold:1`` it is dropped. Resuming returns to Run, or to Idle if nothing was moving
+- ``M0``/``M1`` program pause goes to ``Hold:0`` (immediately; real GRBL waits for the
+  planner to empty first)
 - Alarms on demand. Hard/soft limit alarms (1, 2) lock everything until a soft reset.
   All other alarms reset the controller at once: the RX buffer is flushed (lines already
   sent never get a reply), then the welcome and unlock lines are printed
@@ -31,6 +35,7 @@ import re
 from collections import deque
 from enum import Enum
 
+from grbl_sender.core.grbl_codes import CRITICAL_ALARMS
 from grbl_sender.core.protocol import (
     CYCLE_START,
     FEED_HOLD,
@@ -45,9 +50,9 @@ WELCOME = "Grbl 1.1h ['$' for help]"
 UNLOCK_MSG = "[MSG:'$H'|'$X' to unlock]"
 UNLOCKED_MSG = "[MSG:Caution: Unlocked]"
 RESET_TO_CONTINUE_MSG = "[MSG:Reset to continue]"
-CRITICAL_ALARMS = frozenset({1, 2})  # hard and soft limit: GRBL waits for a soft reset
 
 _MOTION_STATES = frozenset({"Run", "Jog", "Home"})
+_PROGRAM_PAUSE = frozenset({"M0", "M00", "M1", "M01"})
 _AXIS_WORD = re.compile(r"[XYZ][-+.\d]")
 _SETTING_WRITE = re.compile(r"\$(\d+|N\d)=.*")
 _QUERY_REPLIES: dict[str, list[str]] = {
@@ -107,6 +112,7 @@ class FakeGrbl(Transport):
         self._unplugged = False
         self._locked_until_reset = False
         self._status_count = 0
+        self._resume_to = "Run"  # state a cycle start returns to from a completed hold
 
     # --- Transport -------------------------------------------------------------------
 
@@ -253,15 +259,22 @@ class FakeGrbl(Transport):
             return
         elif command == FEED_HOLD:
             if self.state == "Run":
-                self.state, self.substate = "Hold", 1  # decelerating
+                self._hold(substate=1, resume_to="Run")  # decelerating
+            elif self.state == "Idle":
+                self._hold(substate=0, resume_to="Idle")  # nothing moving: hold complete
             elif self.state == "Jog":
                 self.state = "Idle"  # feed hold cancels a jog in GRBL 1.1
         elif command == CYCLE_START:
-            if self.state == "Hold":
-                self.state, self.substate = "Run", None
+            # GRBL 1.1 only resumes a completed hold; a '~' during Hold:1 is dropped.
+            if self.state == "Hold" and self.substate == 0:
+                self.state, self.substate = self._resume_to, None
         elif command == JOG_CANCEL and self.state == "Jog":
             self.state = "Idle"
         # Override and other extended bytes are recorded but otherwise ignored.
+
+    def _hold(self, *, substate: int, resume_to: str) -> None:
+        self.state, self.substate = "Hold", substate
+        self._resume_to = resume_to
 
     def _soft_reset(self) -> None:
         if self._in_motion():
@@ -288,7 +301,10 @@ class FakeGrbl(Transport):
     def _gcode(self, text: str) -> list[str]:
         if self.state in ("Alarm", "Jog"):
             return ["error:9"]
-        if self.state == "Idle" and _AXIS_WORD.search(text):
+        if text in _PROGRAM_PAUSE:
+            # Simplified: real GRBL waits for the planner to empty before holding.
+            self._hold(substate=0, resume_to="Idle")
+        elif self.state == "Idle" and _AXIS_WORD.search(text):
             self.state = "Run"
         return ["ok"]
 

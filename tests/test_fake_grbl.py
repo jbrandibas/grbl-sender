@@ -221,14 +221,34 @@ class TestStates:
         grbl.write(CYCLE_START)
         assert status(grbl).state == "Run"
 
-    def test_resume_while_still_decelerating(self, grbl):
+    def test_resume_while_still_decelerating_is_ignored(self, grbl):
+        # GRBL 1.1 drops a cycle start until the hold is complete (HARDWARE-CHECKS #21)
         send(grbl, "G1X10F500")
         grbl.write(FEED_HOLD + CYCLE_START)
+        assert (grbl.state, grbl.substate) == ("Hold", 1)
+        grbl.complete_motion()
+        grbl.write(CYCLE_START)
         assert (grbl.state, grbl.substate) == ("Run", None)
 
-    def test_feed_hold_when_idle_does_nothing(self, grbl):
-        grbl.write(FEED_HOLD)
+    def test_resume_from_idle_hold_returns_to_idle(self, grbl):
+        grbl.write(FEED_HOLD + CYCLE_START)
+        assert (grbl.state, grbl.substate) == ("Idle", None)
+
+    def test_program_pause_holds_until_cycle_start(self, grbl):
+        assert send(grbl, "M0") == ["ok"]
+        assert (grbl.state, grbl.substate) == ("Hold", 0)
+        grbl.write(CYCLE_START)
         assert grbl.state == "Idle"
+
+    def test_feed_hold_when_idle_goes_straight_to_hold_complete(self, grbl):
+        # GRBL 1.1 protocol.c: Idle + feed hold sets SUSPEND_HOLD_COMPLETE (HARDWARE-CHECKS #19)
+        grbl.write(FEED_HOLD)
+        assert (grbl.state, grbl.substate) == ("Hold", 0)
+
+    def test_lines_queued_during_idle_hold_do_not_start_motion(self, grbl):
+        grbl.write(FEED_HOLD)
+        assert send(grbl, "G1X10F500") == ["ok"]
+        assert (grbl.state, grbl.substate) == ("Hold", 0)
 
     def test_jog_and_cancel(self, grbl):
         assert send(grbl, "$J=G91 G21 X10 F1000") == ["ok"]

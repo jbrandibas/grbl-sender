@@ -56,6 +56,10 @@ ALARM_MESSAGES: dict[int, str] = {
     10: "Homing fail: dual-axis machine could not find the second limit switch.",
 }
 
+# Hard and soft limit alarms. GRBL prints [MSG:Reset to continue] and ignores everything
+# except a soft reset. Every other alarm resets the controller straight away.
+CRITICAL_ALARMS: frozenset[int] = frozenset({1, 2})
+
 
 def error_message(code: int | None) -> str:
     if code is None:
