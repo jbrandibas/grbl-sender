@@ -43,11 +43,11 @@ Replace the sender for a basic real job: connect, home, jog to the stock, zero, 
 - [ ] Open a `.nc`, `.gcode`, `.tap`, or `.txt` file
 - [x] Clean each line: strip `(...)` and `;` comments, all whitespace, blank lines; uppercase
 - [x] Reject the file with a clear message if any cleaned line exceeds the max line length (configurable, default 79 characters; see DECISIONS.md)
-- [ ] Stream with character counting against a configurable RX buffer (default 127)
-- [ ] Show progress: lines sent, lines acknowledged, percent, elapsed time
-- [ ] Pause (`!`), resume (`~`), stop (feed hold, then soft reset `0x18` once motion stops)
-- [ ] On `error:N`, pause the stream and show the line number, the line, and the error meaning
-- [ ] On `ALARM:N`, abort the stream and show the alarm meaning
+- [x] Stream with character counting against a configurable RX buffer (default 127)
+- [ ] Show progress: lines sent, lines acknowledged, percent, elapsed time *(core done in slice 2; needs UI)*
+- [ ] Pause (`!`), resume (`~`), stop (feed hold, then soft reset `0x18` once motion stops) *(core done in slice 2; needs UI)*
+- [ ] On `error:N`, pause the stream and show the line number, the line, and the error meaning *(core done in slice 2; needs UI)*
+- [ ] On `ALARM:N`, abort the stream and show the alarm meaning *(core done in slice 2; needs UI)*
 
 ## Safety rules
 

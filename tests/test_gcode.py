@@ -153,3 +153,14 @@ class TestCleanProgram:
         with pytest.raises(GCodeError):
             clean_program(["G0X10"], max_line_length=4)
         assert clean_program(["G0X10"], max_line_length=5) == [CleanLine(1, "G0X10")]
+
+    @pytest.mark.parametrize("raw", ["$H", "$x", " $RST=* ", "$SLP", "$C", "$J=G91X1F100", "$$"])
+    def test_system_commands_rejected_with_line_number(self, raw):
+        with pytest.raises(GCodeError, match="system command") as info:
+            clean_program(["G21", "(setup)", raw, "G0X1"])
+        assert info.value.line_no == 3
+        assert info.value.raw == raw
+        assert "line 3" in str(info.value)
+
+    def test_dollar_inside_comment_is_fine(self):
+        assert clean_program(["G21 ($H later)"]) == [CleanLine(1, "G21")]
