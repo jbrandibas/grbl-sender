@@ -306,3 +306,63 @@ Joe's call.
 - `press_pause()`, `press_resume()` and `press_reset()` act like the control box buttons and are not recorded as bytes the sender sent.
 
 **Why:** All of this comes from reading GRBL 1.1's `protocol.c` and `gcode.c`, not from the machine (HARDWARE-CHECKS #22–#25). The earlier fake answered a `!?` with the hold already applied, and it acknowledged `M0` straight away. So the tests never saw reports in the order they really arrive, and a Resume-button test exposed the missing `M0`-`ok` signal.
+
+## 2026-12-01: Slice 3, the connection window and console
+
+### The simulator moves into the package
+
+**Decision:** `FakeGrbl` and `ThreadedFakeGrbl` move from `tests/` to `src/grbl_sender/sim/`. `python -m grbl_sender.app --simulator` connects to `make_simulated_grbl()` instead of a serial port. It's paced so a person can follow it: it boots into Alarm, takes 20 ms per line, and takes 0.5 s to stop after a feed hold. Joe's call. This supersedes the paths in the slice 1 and slice 2 entries above.
+
+**Why:** `--simulator` has to work from an installed package, not only from a checkout. It also lets the GUI be run and checked without the machine.
+
+### The connection loop is a Qt-free `core/session.py`
+
+**Decision:** `Session` covers opening the port, the 5 s welcome wait, `$I` after every welcome line, `?` polling, console lines and the lost-link handling. It's built the same way as `Streamer`: single-threaded, non-blocking, an injected clock, and every call returns events. `ui/worker.py` only runs it on a `QThread` and turns its events into signals. The streamer will be plugged into it in the streaming slice. `tests/stream_worker.py` stays until then.
+
+**Why:** CLAUDE.md rule 1. The welcome timeout, the polling, the gating and the byte counting are all tested with plain pytest against `FakeGrbl`. Qt only adds the thread.
+
+**Alternatives:** A `QThread` worker holding all of this. Its tests would need real threads and timing.
+
+### Console lines are byte-counted like the streamer
+
+**Decision:** A console line goes out only when it fits in GRBL's 127-byte RX buffer alongside every console line still waiting for a reply. Otherwise it waits in a local queue. Each `ok`/`error` is matched to the oldest line waiting, and the log shows which line it answers. A welcome line, any `ALARM:N`, or our own soft reset clears the count and the queue, with a note in the log.
+
+**Why:** Typing quickly, or pasting several lines, could otherwise overflow GRBL's buffer. Matching each reply to its line is what makes #24c readable. GRBL flushes its RX buffer on every reset, so the lines in it will never be answered.
+
+**After our soft reset:** console lines are refused until the welcome line arrives (or 5 s passes). A line written just after `0x18` could land before or after GRBL flushes its buffer, which would put the count out of step.
+
+### What the console allows
+
+**Decision:**
+- **Refused when:** not connected, the state is unknown (no status report since the last boot), or after a limit alarm (`needs_reset`).
+- **`$H`, `$X`, `$J=`** follow `allowed_actions`, like their future buttons. `$X` from the console asks for confirmation, like the Unlock button. Joe's call.
+- **Other `$` commands** pass through. GRBL answers `error:8` itself when it needs Idle, and settings writes work in Alarm (#17).
+- **G-code** is allowed in Idle, Run, Hold and Check. Hold is included because #24c sends lines while held after an `M0`. Jog is excluded: GRBL locks G-code out during a jog (`error:9`). The plan listed Jog as allowed; that was wrong.
+- **A lone `?`, `!` or `~`** is sent as the real-time command. Any other line containing a real-time or control character is refused.
+- **A lone `%`** is sent as-is, for #18. Everything else goes through `clean_line`.
+- **Line length:** a line may be up to 126 characters, which is what fits in the RX buffer with its newline. It is not held to the 79-character file limit, so #2 can send its 80-character line and see `error:11`.
+
+### Real-time burst field
+
+**Decision:** The console has a **Burst** field that sends several real-time bytes in one write: `!?`, `0x85 ?`. Every byte must be a real-time command, so nothing in a burst can reach GRBL's RX buffer or upset the count.
+
+**Why:** #22 needs `!?` as a single write. Raw non-real-time bytes (for #5's `\r\n`) are not supported, because they would break the byte count. #5 stays a plain-terminal check.
+
+### Status reports in the log, and the poll rate
+
+**Decision:**
+- The console's status-report filter has three settings: Off, Changes only (the default) and All. "Changes only" logs a report when the state or substate changes.
+- Every log line has a millisecond timestamp, taken on the worker thread as soon as the line is read.
+- The poll rate can be 200 ms (the spec default) or 100 ms. Joe's call, with only those two options.
+
+**Why:** At 5 reports a second, logging every report would bury everything else. The air tests need the substate changes (#15, #23), every report (#13, #22), and timings (#20).
+
+### UI tests use pytest-qt, offscreen
+
+**Decision:** `pytest-qt` is a dev dependency. `tests/conftest.py` sets `QT_QPA_PLATFORM=offscreen`. The UI tests run the real worker thread and window against `ThreadedFakeGrbl`. Joe's call.
+
+### An unexpected exception in the worker closes the connection
+
+**Decision:** If a session call raises anything other than a lost link (which means a bug), the worker logs the traceback, closes the port, and reports "internal error; connection closed". The thread stays up for the next connect.
+
+**Why:** The spec says no crash. A session in a state nobody understands should not stay connected to a machine.

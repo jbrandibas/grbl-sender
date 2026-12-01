@@ -15,19 +15,19 @@ Replace the sender for a basic real job: connect, home, jog to the stock, zero, 
 
 ### 1. Connection
 
-- [ ] List available COM ports with a refresh button
-- [ ] Connect / disconnect at 115200 baud
-- [ ] Detect GRBL from the welcome line and show the version
-- [ ] Handle the board resetting on connect (wait for the welcome line, timeout after 5 s with a clear error)
-- [ ] Clean handling of USB unplug mid-session: mark disconnected, stop any stream, no crash
+- [x] List available COM ports with a refresh button
+- [x] Connect / disconnect at 115200 baud
+- [x] Detect GRBL from the welcome line and show the version
+- [x] Handle the board resetting on connect (wait for the welcome line, timeout after 5 s with a clear error)
+- [x] Clean handling of USB unplug mid-session: mark disconnected, stop any stream, no crash *(no stream UI yet; real unplug behaviour is HARDWARE-CHECKS #26)*
 
 ### 2. Status
 
-- [ ] Poll with `?` every 200 ms while connected
-- [ ] Display machine state (Idle, Run, Hold, Jog, Alarm, Door, Home, Check, Sleep)
-- [ ] Display work and machine positions for X, Y, Z
-- [ ] Display current feed and spindle speed
-- [ ] Console panel showing sent lines and responses, with a manual command input
+- [x] Poll with `?` every 200 ms while connected (100 ms selectable for air tests)
+- [x] Display machine state (Idle, Run, Hold, Jog, Alarm, Door, Home, Check, Sleep)
+- [x] Display work and machine positions for X, Y, Z
+- [x] Display current feed and spindle speed
+- [x] Console panel showing sent lines and responses, with a manual command input
 
 ### 3. Machine control
 

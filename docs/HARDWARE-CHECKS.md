@@ -33,3 +33,27 @@ Anything that involves motion is an **air test**: spindle off, Z raised, a hand 
 | 23 | The control box **Pause** button behaves like `!`: the machine goes `Hold:1`, then `Hold:0`, and GRBL prints nothing else. | Streamer machine-hold detection (`MachineHold`) | **Air test:** start a long move from the sender or a terminal, poll `?` about every 100 ms, press Pause, and record every line GRBL sends. | open |
 | 24 | The control box **Resume** button behaves like `~`: from `Hold:0` the machine goes back to `Run`. During `Hold:1` it is ignored. After an `M0`, the `ok` for the `M0` line arrives only when Resume is pressed. `M1` is ignored. | Streamer auto-resume (`MachineResume`), fake `M0` handling | **Air test:** (a) pause with the button, wait for `Hold:0`, press Resume, and record the reports. (b) Press Pause then Resume quickly, during `Hold:1`. (c) Send `G4P0`, `M0`, `G4P0` one line at a time and note when each `ok` arrives relative to pressing Resume. (d) Send `M1` and confirm it just returns `ok`. | open |
 | 25 | The control box **Reset** button behaves like `0x18`: during motion it prints `ALARM:3`, then the welcome line, then `[MSG:'$H'\|'$X' to unlock]`. While Idle or at `Hold:0` it prints only the welcome line. | Streamer: welcome we didn't send faults the stream; alarm during a stream aborts it | **Air test:** (a) while Idle, press Reset and record the output. (b) During a slow move, press Reset and record the output. Re-home afterwards. | open |
+| 26 | Unplugging the USB cable mid-session makes pyserial raise on the next read or write (Windows: `SerialException`, e.g. "ClearCommError failed"), and the app shows "Connection lost" without hanging. | `SerialTransport`, `Session` lost-link handling | Connect in the app, machine Idle. Pull the USB cable. Expect "Connection lost: …" within a second, controls disabled, no freeze. Plug back in, Refresh, Connect. | open |
+| 27 | Opening the port resets the board (DTR), so the welcome line arrives well inside the 5 s connect timeout. | `Session` welcome wait | Connect in the app and note the time between "Connecting" and "connected" in the log. If it times out, the board doesn't reset on open (tell Claude: the fix is sending `0x18` on connect). | open |
+| 28 | Disconnecting (closing the port) doesn't disturb the machine: no reset, no alarm, position kept. | Disconnect button, app close | Connect, `$X` or home, note the position, Disconnect, Connect again. Expect a welcome line (the reset from #27), then the same machine position if homing isn't forced on boot. Do not disconnect during motion. | open |
+
+## Running the air tests from the app
+
+`python -m grbl_sender.app`, pick the port, Connect. Everything below uses the console and the Real-time buttons. Set **Status reports** to **All** when a check asks you to record every report, and **Status poll** to **100 ms** for #15, #20 and #23. Use **Save log…** afterwards; every line has a millisecond timestamp.
+
+A slow, long move to start from Idle (after homing): `G91 G1 X200 F300` (relative, so it moves 200 mm from wherever it is: check there's room). A faster one for #15/#20/#21: raise `F` to your fastest cutting feed. Put the machine back with `G90` afterwards.
+
+| # | In the app |
+|---|---|
+| 7 | Start the slow move, then **Soft reset**. Log shows `ALARM:3`, welcome, unlock message, in order. |
+| 8 | Start the slow move, **Feed hold**, wait for `Hold:0` in the log, then **Soft reset**. |
+| 9 | Send `$J=G91 X200 F300` from the console, then **Feed hold**. |
+| 11, 12 | Only with soft limits on: jog past the travel limit with `$J=…`. Before resetting, press **Status ?** and check a report comes back. |
+| 15, 20 | Poll 100 ms, status reports **All**. Start the fast move, **Feed hold**, read the `Hold:1` → `Hold:0` timestamps. |
+| 16 | `$H`, then **Soft reset** while it homes. |
+| 19 | Machine Idle: **Feed hold**, **Status ?**, then **Cycle start**. |
+| 21 | Start the fast move, press **Feed hold** then **Cycle start** straight away. The log should stay in `Hold`. Then press **Cycle start** again and expect `Run`. |
+| 22 | Status reports **All**. Start the slow move, type `!?` in the **Burst** field, Send burst. The next report in the log is the answer. |
+| 23, 24, 25 | Poll 100 ms, status reports **All**, press the control box buttons and save the log. For #24c type `G4P0`, `M0`, `G4P0` one at a time in the console: each line's `ok` shows `[the line]` it answers. |
+
+Not from the app: #5 (`\r\n` line endings) still needs a plain serial terminal, because the app always sends `\n`.
