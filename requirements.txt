@@ -1,0 +1,9 @@
+# Exact pins for a reproducible dev environment.
+# pyproject.toml declares the same packages with minimum versions.
+PySide6==6.12.1
+pyserial==3.5
+pytest==9.2.0
+ruff==0.17.6
+
+# Install this project itself in editable mode, so `import grbl_sender` works everywhere.
+-e .

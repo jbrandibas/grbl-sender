@@ -10,7 +10,7 @@ This is a personal tool and a portfolio piece. Code quality, tests, and clear do
 
 ## Stack
 
-- Python 3.12, Windows 11 is the target OS
+- Python 3.13, Windows 11 is the target OS
 - PySide6 (Qt) for the GUI
 - pyserial for serial I/O
 - pytest for tests, ruff for lint and format
@@ -23,6 +23,7 @@ src/grbl_sender/
   core/            # pure Python, NO Qt imports allowed here
     gcode.py       # line cleaning: strip comments, whitespace, uppercase
     protocol.py    # parse ok / error:N / ALARM:N / <status> / [msg] / welcome
+    grbl_codes.py  # error and alarm code meanings (GRBL 1.1)
     streamer.py    # character-counting streamer, buffer accounting
     transport.py   # Transport interface + SerialTransport
     machine.py     # machine state model (state, positions, WCO, feed/speed)
@@ -33,6 +34,7 @@ tests/
 docs/
   SPEC-mvp.md      # current milestone spec
   DECISIONS.md     # decision log, append-only
+  HARDWARE-CHECKS.md  # GRBL behaviours awaiting confirmation on the real machine
 ```
 
 ## Commands
@@ -66,6 +68,6 @@ python -m grbl_sender.app
 ## GRBL reference notes
 
 - Baud rate 115200. On connect, GRBL prints a welcome line like `Grbl 1.1h ['$' for help]`. Read the version from it and from `$I`.
-- Firmware on this machine is assumed to be GRBL 1.1 but not confirmed. Do not hard-code buffer sizes; read them from config (default RX buffer 127 bytes).
+- Firmware on this machine is GRBL 1.1h, confirmed via `$I` on 2026-12-01 (`[VER:1.1h.20190825:]`, `[OPT:V,15,128]`). Do not hard-code buffer sizes; read them from config (default RX buffer 127 bytes). Other unconfirmed GRBL behaviours are tracked in `docs/HARDWARE-CHECKS.md`.
 - Status reports look like `<Idle|MPos:0.000,0.000,0.000|FS:0,0|WCO:0.000,0.000,0.000>`. Fields vary with `$10`; parse defensively and ignore unknown fields.
 - Work position = MPos - WCO (or WPos directly if reported).

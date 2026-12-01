@@ -41,8 +41,8 @@ Replace the sender for a basic real job: connect, home, jog to the stock, zero, 
 ### 4. File streaming
 
 - [ ] Open a `.nc`, `.gcode`, `.tap`, or `.txt` file
-- [ ] Clean each line: strip `(...)` and `;` comments, whitespace, blank lines; uppercase
-- [ ] Reject the file with a clear message if any cleaned line exceeds 80 characters
+- [x] Clean each line: strip `(...)` and `;` comments, all whitespace, blank lines; uppercase
+- [x] Reject the file with a clear message if any cleaned line exceeds the max line length (configurable, default 79 characters; see DECISIONS.md)
 - [ ] Stream with character counting against a configurable RX buffer (default 127)
 - [ ] Show progress: lines sent, lines acknowledged, percent, elapsed time
 - [ ] Pause (`!`), resume (`~`), stop (feed hold, then soft reset `0x18` once motion stops)
