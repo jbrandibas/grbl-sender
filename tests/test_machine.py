@@ -2,7 +2,7 @@ import pytest
 
 from grbl_sender.core.machine import Action, MachineModel, MachineState, allowed_actions
 from grbl_sender.core.protocol import parse_line
-from tests.fake_grbl import FakeGrbl
+from grbl_sender.sim.fake_grbl import FakeGrbl
 
 
 def feed(model, *lines):

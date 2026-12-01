@@ -33,7 +33,7 @@ from grbl_sender.core.streamer import (
     StreamState,
     _is_program_pause,
 )
-from tests.fake_grbl import WELCOME, FakeGrbl
+from grbl_sender.sim.fake_grbl import WELCOME, FakeGrbl
 
 
 class FakeClock:

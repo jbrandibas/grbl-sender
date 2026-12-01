@@ -27,10 +27,13 @@ src/grbl_sender/
     streamer.py    # character-counting streamer, buffer accounting
     transport.py   # Transport interface + SerialTransport
     machine.py     # machine state model (state, positions, WCO, feed/speed)
+    session.py     # connection session: welcome, polling, console byte counting
+  sim/             # GRBL simulator (tests and --simulator); no Qt
+    fake_grbl.py   # in-memory GRBL simulator implementing Transport
+    threaded_fake.py  # background-thread wrapper that behaves like a live link
   ui/              # PySide6 widgets, signals, main window
-  app.py           # entry point
-tests/
-  fake_grbl.py     # in-memory GRBL simulator implementing Transport
+  app.py           # entry point (--simulator runs against the fake)
+tests/             # pytest; UI tests use pytest-qt, offscreen
 docs/
   SPEC-mvp.md      # current milestone spec
   DECISIONS.md     # decision log, append-only
@@ -51,7 +54,7 @@ python -m grbl_sender.app
 
 1. `core/` never imports Qt. All protocol, parsing, and streaming logic must be testable with plain pytest.
 2. Serial I/O runs on a worker thread. The UI thread never blocks on serial reads or writes. Cross-thread communication goes through Qt signals only.
-3. Every change to `core/` ships with tests that run against `tests/fake_grbl.py`. No test may require real hardware.
+3. Every change to `core/` ships with tests that run against `src/grbl_sender/sim/fake_grbl.py`. No test may require real hardware.
 4. Never run code that opens a real serial port. Hardware testing is done by Joe only. If a task needs hardware verification, say so in the summary and stop.
 5. Real-time commands (`?`, `!`, `~`, `0x18`, `0x85`) are sent immediately and are never counted against the planner buffer.
 6. Motion commands are only allowed in safe states (see the safety section of the spec). When in doubt, refuse the command and surface a message.

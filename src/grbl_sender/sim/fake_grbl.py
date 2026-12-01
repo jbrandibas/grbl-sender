@@ -115,7 +115,6 @@ class FakeGrbl(Transport):
         self._open = False
         self._unplugged = False
         self._locked_until_reset = False
-        self._program_paused = False
         self._status_count = 0
         self._resume_to = "Run"  # state a cycle start returns to from a completed hold
         self._program_paused = False  # inside an M0: line processing is suspended

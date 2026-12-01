@@ -13,7 +13,7 @@ from grbl_sender.core.protocol import (
     parse_line,
 )
 from grbl_sender.core.transport import Transport, TransportError
-from tests.fake_grbl import (
+from grbl_sender.sim.fake_grbl import (
     RESET_TO_CONTINUE_MSG,
     UNLOCK_MSG,
     UNLOCKED_MSG,

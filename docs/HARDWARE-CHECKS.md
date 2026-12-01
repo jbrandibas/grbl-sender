@@ -1,6 +1,6 @@
 # Hardware checks
 
-This file lists GRBL behaviours that the code and `tests/fake_grbl.py` currently assume but that have **not** been confirmed on the FoxAlien Vasto XXL. Joe confirms them on the real machine. When you check one, record the result and the date. If the machine behaves differently, fix both the code and the fake.
+This file lists GRBL behaviours that the code and `src/grbl_sender/sim/fake_grbl.py` currently assume but that have **not** been confirmed on the FoxAlien Vasto XXL. Joe confirms them on the real machine. When you check one, record the result and the date. If the machine behaves differently, fix both the code and the fake.
 
 Status key: **open** (unverified), **confirmed**, **differs** (code needs changing).
 

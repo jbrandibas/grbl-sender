@@ -23,7 +23,7 @@ ruff check . && ruff format .
 
 - `src/grbl_sender/core/`: pure-Python protocol, parsing, and streaming logic (no Qt)
 - `src/grbl_sender/ui/`: PySide6 GUI
-- `tests/fake_grbl.py`: in-memory GRBL simulator used by the tests
+- `src/grbl_sender/sim/fake_grbl.py`: in-memory GRBL simulator used by the tests
 - `docs/`: spec, decision log, and hardware checks still to confirm on the real machine
 
 ## Safety

@@ -59,7 +59,7 @@ Replace the sender for a basic real job: connect, home, jog to the stock, zero, 
 
 ## Testing
 
-- `tests/fake_grbl.py` simulates: welcome line, `ok`/`error` responses, status reports with state changes, a finite RX buffer that drops or errors on overflow, alarms, and real-time commands.
+- `src/grbl_sender/sim/fake_grbl.py` simulates: welcome line, `ok`/`error` responses, status reports with state changes, a finite RX buffer that drops or errors on overflow, alarms, and real-time commands.
 - Required test coverage in `core/`: line cleaning, every response type in the parser, status parsing with missing or extra fields, streamer buffer accounting (never exceeds the buffer), pause/resume/stop sequences, error and alarm handling mid-stream.
 - Hardware acceptance (Joe only): air-cut a known file with the spindle off and the Z raised, then a real cut on scrap.
 
