@@ -24,9 +24,11 @@ STATE_COLOURS = {
 _UNKNOWN_COLOUR = "#757575"
 
 
-def state_text(machine: MachineState | None) -> str:
+def state_text(machine: MachineState | None, *, stale: bool = False) -> str:
     if machine is None:
         return "Not connected"
+    if stale:
+        return f"{state_text(machine)} (no reports)"
     if machine.state is None:
         return "Unknown"
     if machine.substate is None:
@@ -85,10 +87,11 @@ class StatusPanel(QGroupBox):
         layout.addWidget(self.lock_label)
         self.show_machine(None)
 
-    def show_machine(self, machine: MachineState | None) -> None:
-        """Show a snapshot, or ``None`` for "not connected"."""
-        text = state_text(machine)
-        state = machine.state if machine is not None else None
+    def show_machine(self, machine: MachineState | None, *, stale: bool = False) -> None:
+        """Show a snapshot, or ``None`` for "not connected". ``stale`` greys the state
+        out: status reports have stopped, so it may no longer be true."""
+        text = state_text(machine, stale=stale)
+        state = machine.state if machine is not None and not stale else None
         colour = STATE_COLOURS.get(state or "", _UNKNOWN_COLOUR)
         self.state_label.setText(f"  {text}")
         self.state_label.setStyleSheet(

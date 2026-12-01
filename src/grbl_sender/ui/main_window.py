@@ -44,6 +44,7 @@ from grbl_sender.core.session import (
     Received,
     Refused,
     SessionEvent,
+    StatusStale,
     is_unlock_command,
     parse_realtime_burst,
 )
@@ -93,6 +94,8 @@ class MainWindow(QMainWindow):
         self._formatter = LogFormatter()
         self._link = Link.DISCONNECTED
         self._version_text = ""
+        self._machine = None
+        self._stale = False
 
         self.controller = SessionController(transport_factory, self)
         self.controller.event.connect(self._on_event)
@@ -203,6 +206,7 @@ class MainWindow(QMainWindow):
         if link is not Link.CONNECTED:
             self._version_text = ""
         if link is Link.DISCONNECTED:
+            self._machine, self._stale = None, False
             self.status_panel.show_machine(None)
         self.connection_label.setText(message or link.name.capitalize())
         self.connection_label.setStyleSheet("color: #e53935;" if error else "")
@@ -239,7 +243,11 @@ class MainWindow(QMainWindow):
                 else:
                     self._set_link(Link.DISCONNECTED, f"Connection lost: {reason}", error=True)
             case MachineChanged(machine=machine):
-                self.status_panel.show_machine(machine)
+                self._machine = machine
+                self.status_panel.show_machine(machine, stale=self._stale)
+            case StatusStale(stale=stale):
+                self._stale = stale
+                self.status_panel.show_machine(self._machine, stale=stale)
             case Received(response=Feedback(kind="VER", text=text)):
                 self.connection_label.setText(f"Connected: {self._version_text}  [VER:{text}]")
 

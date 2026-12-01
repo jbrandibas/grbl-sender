@@ -95,3 +95,14 @@ def test_machine_changes_are_not_logged():
 def test_timestamp_has_milliseconds():
     stamp = format_timestamp(0.215)
     assert len(stamp) == 12 and stamp.endswith(".215")
+
+
+def test_connecting_and_stale_status():
+    from grbl_sender.core.session import Connecting, StatusStale
+
+    assert text(Connecting()).startswith("== connecting")
+    f = LogFormatter()
+    report = rx("<Idle|MPos:0.000,0.000,0.000|FS:0,0>")
+    text(report, f)
+    assert text(StatusStale(True, 2.0), f) is None
+    assert text(report, f) is not None  # first report after a gap is always shown

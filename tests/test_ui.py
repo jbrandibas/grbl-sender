@@ -243,3 +243,43 @@ def test_simulator_window_builds(qtbot):
     assert "simulator" in win.windowTitle()
     assert win.port_combo.currentData() == SIMULATOR_PORT
     win.close()
+
+
+def test_connecting_is_logged_with_a_timestamp(qtbot, window):
+    connect(qtbot, window)
+    log = window.console.text()
+    assert log.index("== connecting") < log.index("== connected")
+
+
+def test_stale_status_greys_out_the_state(qtbot, window):
+    import time
+
+    from grbl_sender.core.session import StatusStale
+
+    connect(qtbot, window)
+    window._on_event(StatusStale(True, 2.0), time.time())
+    assert window.status_panel.state_label.text().strip() == "Alarm (no reports)"
+    window._on_event(StatusStale(False, 0.0), time.time())
+    assert window.status_panel.state_label.text().strip() == "Alarm"
+
+
+def test_poll_interval_reaches_the_session(qtbot, controller_for):
+    from grbl_sender.core.protocol import STATUS_QUERY
+
+    fake = fast_fake()
+    controller, rec = controller_for(lambda port: fake)
+    controller.open("ANY")
+    qtbot.waitUntil(lambda: bool(rec.of(Connected)), timeout=WAIT_MS)
+
+    def polls_in(seconds):
+        with fake.locked() as f:
+            start = f.realtime_received.count(STATUS_QUERY)
+        qtbot.wait(int(seconds * 1000))
+        with fake.locked() as f:
+            return f.realtime_received.count(STATUS_QUERY) - start
+
+    slow = polls_in(1.0)  # about 5 at 200 ms
+    controller.set_poll_interval(0.1)
+    qtbot.wait(150)
+    fast = polls_in(1.0)  # about 10 at 100 ms
+    assert slow <= 6 and fast >= 8, (slow, fast)

@@ -16,7 +16,11 @@ Console lines use character counting, like the streamer. A line is written only 
 fits in GRBL's RX buffer alongside every console line still waiting for its reply.
 Otherwise it waits in a local queue. Each ``ok`` or ``error`` is matched to the oldest
 line in flight. A controller reset (welcome line, alarm, or our own soft reset) flushes
-GRBL's buffer, so the count and the queue are cleared then too.
+GRBL's buffer, so the count and the queue are cleared then too, and console lines are
+refused until the welcome line arrives. A queued line is checked again against the
+machine state just before it is written; if it is no longer allowed, the queue is
+dropped. If status reports stop for ``status_timeout``, lines are refused until they
+come back.
 
 Safety (spec, "Safety rules"; CLAUDE.md rule 6): console lines are refused unless the
 state is known and allows them. See ``console_refusal``.
@@ -30,6 +34,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 
 from grbl_sender.core.gcode import GCodeError, clean_line
+from grbl_sender.core.grbl_codes import CRITICAL_ALARMS
 from grbl_sender.core.machine import Action, MachineModel, MachineState, allowed_actions
 from grbl_sender.core.protocol import (
     CYCLE_START,
@@ -41,8 +46,8 @@ from grbl_sender.core.protocol import (
     Error,
     Ok,
     Response,
+    Status,
     Welcome,
-    is_realtime_byte,
     parse_line,
 )
 from grbl_sender.core.streamer import DEFAULT_RX_BUFFER_SIZE
@@ -53,6 +58,9 @@ FAST_POLL_INTERVAL = 0.1  # for the air tests that watch hold substates change
 POLL_INTERVALS = (DEFAULT_POLL_INTERVAL, FAST_POLL_INTERVAL)
 DEFAULT_WELCOME_TIMEOUT = 5.0  # spec: board resets on connect; give up after 5 s
 DEFAULT_RESET_TIMEOUT = 5.0
+# No status report for this long while connected: the shown state can't be trusted, so
+# console lines are refused until reports come back. 10 polls at 200 ms.
+DEFAULT_STATUS_TIMEOUT = 2.0
 MAX_LINES_PER_STEP = 50  # read at most this many lines per step, so commands get a turn
 BUILD_INFO_QUERY = "$I"  # sent after every welcome line: full version and buffer size
 
@@ -70,6 +78,13 @@ REALTIME_NAMES: dict[bytes, str] = {
 }
 
 
+# The console and the burst field send only these. GRBL 1.1 also acts on other bytes
+# >= 0x80 (overrides, coolant toggles, safety door), but nothing in this slice needs them,
+# and some (0x84, safety door) lead to states the app doesn't handle yet.
+SENDABLE_REALTIME = frozenset(REALTIME_NAMES)
+_LONE_REALTIME = {"?": STATUS_QUERY, "!": FEED_HOLD, "~": CYCLE_START}
+
+
 class SessionState(Enum):
     DISCONNECTED = auto()
     CONNECTING = auto()  # port open, waiting for the welcome line
@@ -77,6 +92,11 @@ class SessionState(Enum):
 
 
 # --- Events ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Connecting:
+    """The port is open; waiting for GRBL's welcome line."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +154,14 @@ class MachineChanged:
 
 
 @dataclass(frozen=True, slots=True)
+class StatusStale:
+    """Status reports stopped (``stale=True``) or came back (``stale=False``)."""
+
+    stale: bool
+    seconds: float  # how long without a report when it went stale
+
+
+@dataclass(frozen=True, slots=True)
 class Refused:
     text: str
     reason: str
@@ -145,7 +173,8 @@ class Notice:
 
 
 SessionEvent = (
-    Connected
+    Connecting
+    | Connected
     | ConnectFailed
     | Disconnected
     | LineSent
@@ -154,6 +183,7 @@ SessionEvent = (
     | Received
     | UnmatchedReply
     | MachineChanged
+    | StatusStale
     | Refused
     | Notice
 )
@@ -183,9 +213,7 @@ def prepare_console_line(text: str) -> str:
 
 def lone_realtime_command(text: str) -> bytes | None:
     """``?``, ``!`` or ``~`` typed on their own mean the real-time command."""
-    stripped = text.strip()
-    data = stripped.encode("ascii", errors="ignore")
-    return data if data in (STATUS_QUERY, FEED_HOLD, CYCLE_START) else None
+    return _LONE_REALTIME.get(text.strip())
 
 
 def is_unlock_command(text: str) -> bool:
@@ -238,8 +266,9 @@ def parse_realtime_burst(text: str) -> bytes:
     """Parse the burst field into bytes sent in one write.
 
     Accepts ``?``, ``!``, ``~`` characters and hex bytes (``0x18``, ``0x85``), separated
-    by spaces or run together: ``!?``, ``! ?``, ``0x85 ?``. Every byte must be a
-    real-time command, so nothing in a burst can enter GRBL's RX buffer.
+    by spaces or run together: ``!?``, ``! ?``, ``0x85 ?``. Every byte must be one of the
+    five real-time commands in ``SENDABLE_REALTIME``, so nothing in a burst can enter
+    GRBL's RX buffer or trigger an override, coolant toggle or safety door.
     """
     data = bytearray()
     for token in text.split():
@@ -251,14 +280,16 @@ def parse_realtime_burst(text: str) -> bytes:
             if not 0 <= value <= 0xFF:
                 raise ConsoleInputError(f"{token!r} is not a single byte")
             data.append(value)
+        elif token.isascii():
+            data += token.encode("ascii")
         else:
-            data += token.encode("ascii", errors="replace")
+            raise ConsoleInputError(f"{token!r} contains non-ASCII characters")
     if not data:
         raise ConsoleInputError("nothing to send")
     for byte in data:
-        if not is_realtime_byte(byte):
+        if bytes([byte]) not in SENDABLE_REALTIME:
             raise ConsoleInputError(
-                f"{bytes([byte])!r} is not a real-time command; use the console for lines"
+                f"{_show_byte(byte)} is not one of ? ! ~ 0x18 0x85; use the console for lines"
             )
     return bytes(data)
 
@@ -266,7 +297,7 @@ def parse_realtime_burst(text: str) -> bytes:
 def describe_realtime(data: bytes) -> str:
     """``b"!?"`` -> ``"! ? (feed hold, status query)"``, for the log."""
     shown = " ".join(_show_byte(b) for b in data)
-    names = ", ".join(REALTIME_NAMES.get(bytes([b]), "override") for b in data)
+    names = ", ".join(REALTIME_NAMES.get(bytes([b]), "unknown") for b in data)
     return f"{shown} ({names})"
 
 
@@ -275,6 +306,12 @@ def _show_byte(byte: int) -> str:
 
 
 # --- Session --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _Queued:
+    text: str
+    internal: bool = False  # sent by the session itself ($I), not gated
 
 
 @dataclass(slots=True)
@@ -293,6 +330,7 @@ class Session:
         poll_interval: float = DEFAULT_POLL_INTERVAL,
         welcome_timeout: float = DEFAULT_WELCOME_TIMEOUT,
         reset_timeout: float = DEFAULT_RESET_TIMEOUT,
+        status_timeout: float = DEFAULT_STATUS_TIMEOUT,
     ) -> None:
         self._transport = transport
         self._clock = clock
@@ -300,13 +338,18 @@ class Session:
         self._poll_interval = poll_interval
         self._welcome_timeout = welcome_timeout
         self._reset_timeout = reset_timeout
+        self._status_timeout = status_timeout
         self._state = SessionState.DISCONNECTED
         self._model = MachineModel()
         self._in_flight: deque[_InFlight] = deque()
-        self._queue: deque[str] = deque()
+        self._queue: deque[_Queued] = deque()
         self._welcome_deadline = 0.0
         self._next_poll = 0.0
-        self._reset_deadline: float | None = None  # set while our soft reset is pending
+        # Set while GRBL is resetting (our 0x18, or an alarm that resets it) and we are
+        # waiting for its welcome line. Console lines are refused until then.
+        self._reset_deadline: float | None = None
+        self._last_status_at = 0.0
+        self._status_stale = False
 
     # --- Read-only views ---------------------------------------------------------------
 
@@ -330,6 +373,10 @@ class Session:
     def queued_lines(self) -> int:
         return len(self._queue)
 
+    @property
+    def status_stale(self) -> bool:
+        return self._status_stale
+
     # --- Commands ----------------------------------------------------------------------
 
     def connect(self) -> list[SessionEvent]:
@@ -341,7 +388,7 @@ class Session:
             return [ConnectFailed(str(exc))]
         self._state = SessionState.CONNECTING
         self._welcome_deadline = self._clock() + self._welcome_timeout
-        return []
+        return [Connecting()]
 
     def disconnect(self, reason: str = "disconnected") -> list[SessionEvent]:
         if self._state is SessionState.DISCONNECTED:
@@ -367,9 +414,10 @@ class Session:
             return []
         if reason := self._line_refusal(line):
             return [Refused(line, reason)]
-        self._queue.append(line)
+        item = _Queued(line)
+        self._queue.append(item)
         events = self._pump()
-        if self._queue and self._queue[-1] == line:
+        if self._queue and self._queue[-1] is item:
             events.append(LineQueued(line, len(self._queue)))
         return events
 
@@ -378,8 +426,8 @@ class Session:
         shown = describe_realtime(data) if data else ""
         if self._state is not SessionState.CONNECTED:
             return [Refused(shown, "not connected")]
-        if not data or not all(is_realtime_byte(b) for b in data):
-            return [Refused(shown or repr(data), "not a real-time command")]
+        if not data or not all(bytes([b]) in SENDABLE_REALTIME for b in data):
+            return [Refused(shown or repr(data), "not one of ? ! ~ 0x18 0x85")]
         events = self._write(data, [RealtimeSent(data)])
         if SOFT_RESET in data and self._state is SessionState.CONNECTED:
             events += self._expect_reset()
@@ -414,7 +462,9 @@ class Session:
         if self._state is not SessionState.CONNECTED:
             return "not connected"
         if self._reset_deadline is not None:
-            return "waiting for GRBL to finish a soft reset"
+            return "waiting for GRBL to finish resetting (welcome line)"
+        if self._status_stale:
+            return "no recent status report; the machine state is unknown"
         if len(line) + 1 > self.rx_buffer_size:
             return f"is {len(line)} characters; GRBL's buffer holds {self.rx_buffer_size - 1}"
         return console_refusal(line, self.machine)
@@ -442,9 +492,14 @@ class Session:
                     events.append(Received(raw, response, self._in_flight.popleft().text))
                 else:
                     events += [Received(raw, response), UnmatchedReply(raw)]
-            case Alarm():
+            case Alarm(code=code):
                 events.append(Received(raw, response))
                 events += self._flush_console("alarm")
+                if code not in CRITICAL_ALARMS:  # GRBL resets now; limit alarms lock
+                    self._reset_deadline = self._clock() + self._reset_timeout
+            case Status():
+                events.append(Received(raw, response))
+                events += self._status_received()
             case _:
                 events.append(Received(raw, response))
 
@@ -460,14 +515,27 @@ class Session:
             self._state = SessionState.CONNECTED
             events.append(Connected(welcome.version, welcome.raw))
         else:
-            ours = self._reset_deadline is not None
-            if not ours:
-                events.append(Notice("GRBL reset (welcome line received unexpectedly)"))
+            if self._reset_deadline is None:
+                message = "GRBL reset (welcome line received unexpectedly)"
+                if self._in_flight:
+                    # A line written after the reset but before we read the welcome
+                    # line is dropped from our count, although GRBL will answer it.
+                    message += "; replies just after this may be matched to the wrong line"
+                events.append(Notice(message))
             events += self._flush_console("reset")
         self._reset_deadline = None
-        self._next_poll = self._clock()  # learn the new state straight away
-        self._queue.append(BUILD_INFO_QUERY)
+        now = self._clock()
+        self._next_poll = now  # learn the new state straight away
+        self._last_status_at = now  # the status timeout restarts with the board
+        self._queue.append(_Queued(BUILD_INFO_QUERY, internal=True))
         return events
+
+    def _status_received(self) -> list[SessionEvent]:
+        self._last_status_at = self._clock()
+        if not self._status_stale:
+            return []
+        self._status_stale = False
+        return [StatusStale(False, 0.0), Notice("status reports are back")]
 
     def _expect_reset(self) -> list[SessionEvent]:
         """We sent 0x18: GRBL flushes its RX buffer, so drop our count and queue now."""
@@ -487,9 +555,19 @@ class Session:
         """Write queued lines while they fit in GRBL's RX buffer."""
         events: list[SessionEvent] = []
         while self._queue and self._state is SessionState.CONNECTED:
-            line = self._queue[0]
+            item = self._queue[0]
+            line = item.text
             size = len(line) + 1
             if self.bytes_in_flight + size > self.rx_buffer_size:
+                break
+            if not item.internal and (reason := self._line_refusal(line)):
+                # The machine changed state while the line waited. Later lines may
+                # depend on it (modal G-code), so drop the whole queue, not just this one.
+                dropped = len(self._queue) - 1
+                self._queue.clear()
+                events.append(Refused(line, f"{reason} (it was queued)"))
+                if dropped:
+                    events.append(Notice(f"{dropped} more queued console line(s) dropped"))
                 break
             self._queue.popleft()
             self._in_flight.append(_InFlight(line, size))
@@ -515,7 +593,21 @@ class Session:
             ]
         if self._reset_deadline is not None and now >= self._reset_deadline:
             self._reset_deadline = None
-            return [Notice("no welcome line after the soft reset; console unblocked")]
+            return [Notice("no welcome line after the reset; console unblocked")]
+        waited = now - self._last_status_at
+        if (
+            self._state is SessionState.CONNECTED
+            and not self._status_stale
+            and waited >= self._status_timeout
+        ):
+            self._status_stale = True
+            return [
+                StatusStale(True, waited),
+                Notice(
+                    f"no status report for {waited:.1f} s; console lines refused until "
+                    "reports come back"
+                ),
+            ]
         return []
 
     def _lost(self, reason: str) -> list[SessionEvent]:
@@ -530,5 +622,6 @@ class Session:
         self._in_flight.clear()
         self._queue.clear()
         self._reset_deadline = None
+        self._status_stale = False
         with suppress(TransportError):
             self._transport.close()

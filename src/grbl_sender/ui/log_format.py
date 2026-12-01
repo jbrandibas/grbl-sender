@@ -17,6 +17,7 @@ from grbl_sender.core.protocol import Alarm, Error, Ok, Status, Welcome
 from grbl_sender.core.session import (
     Connected,
     ConnectFailed,
+    Connecting,
     Disconnected,
     LineQueued,
     LineSent,
@@ -25,6 +26,7 @@ from grbl_sender.core.session import (
     Received,
     Refused,
     SessionEvent,
+    StatusStale,
     UnmatchedReply,
     describe_realtime,
 )
@@ -82,6 +84,13 @@ class LogFormatter:
                 return LogLine(LogKind.REFUSED, f"!! not sent: {text}: {reason}")
             case Notice(message=message):
                 return LogLine(LogKind.NOTE, f"-- {message}")
+            case Connecting():
+                return LogLine(
+                    LogKind.CONNECTION, "== connecting: port open, waiting for the welcome line"
+                )
+            case StatusStale(stale=True):
+                self._last_status = None  # log the first report when they come back
+                return None  # the session's Notice says it in words
             case Connected(welcome=welcome):
                 self._last_status = None
                 return LogLine(LogKind.CONNECTION, f"== connected: {welcome}")

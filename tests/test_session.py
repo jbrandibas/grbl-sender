@@ -11,6 +11,7 @@ from grbl_sender.core.session import (
     BUILD_INFO_QUERY,
     Connected,
     ConnectFailed,
+    Connecting,
     ConsoleInputError,
     Disconnected,
     LineQueued,
@@ -22,6 +23,7 @@ from grbl_sender.core.session import (
     Refused,
     Session,
     SessionState,
+    StatusStale,
     UnmatchedReply,
     describe_realtime,
     is_unlock_command,
@@ -78,7 +80,7 @@ def connected(fake: FakeGrbl | None = None, **kwargs):
 
 def test_welcome_connects_and_asks_for_build_info():
     session, fake, _ = make()
-    assert session.connect() == []
+    assert session.connect() == [Connecting()]
     assert session.state is SessionState.CONNECTING
     events = session.step()
     assert of(events, Connected) == [Connected("1.1h", fake.welcome)]
@@ -389,7 +391,7 @@ def test_our_soft_reset_flushes_and_blocks_lines_until_welcome():
     assert RealtimeSent(SOFT_RESET) in events
     assert of(events, Notice)  # the in-flight line was dropped
     assert session.bytes_in_flight == 0
-    assert "soft reset" in of(session.send_line("$$"), Refused)[0].reason
+    assert "resetting" in of(session.send_line("$$"), Refused)[0].reason
     fake.planner_full = False
     events = run(session, fake)
     assert not any("unexpectedly" in n.message for n in of(events, Notice))
@@ -500,7 +502,9 @@ def test_parse_realtime_burst(text, expected):
     assert parse_realtime_burst(text) == expected
 
 
-@pytest.mark.parametrize("text", ["", "   ", "G", "!G", "0x41", "0xZZ", "0x1FF"])
+@pytest.mark.parametrize(
+    "text", ["", "   ", "G", "!G", "0x41", "0xZZ", "0x1FF", "0x84", "0xA0", "0x91", "é", "!é"]
+)
 def test_parse_realtime_burst_rejects(text):
     with pytest.raises(ConsoleInputError):
         parse_realtime_burst(text)
@@ -509,7 +513,7 @@ def test_parse_realtime_burst_rejects(text):
 def test_describe_realtime():
     assert describe_realtime(b"!?") == "! ? (feed hold, status query)"
     assert describe_realtime(b"\x18") == "0x18 (soft reset)"
-    assert describe_realtime(b"\x91") == "0x91 (override)"
+    assert describe_realtime(b"\x91") == "0x91 (unknown)"
 
 
 def test_is_unlock_command():
@@ -523,3 +527,120 @@ def test_prepare_console_line():
     assert prepare_console_line("%") == "%"
     with pytest.raises(ConsoleInputError):
         prepare_console_line("G0X1\x18")
+
+
+# --- Review fixes ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("text", ["~é", "!→", "? x"])
+def test_realtime_character_with_junk_is_not_sent_as_realtime(text):
+    session, fake, _ = connected()
+    before = list(fake.realtime_received)
+    assert of(session.send_line(text), Refused)
+    assert fake.realtime_received == before
+
+
+@pytest.mark.parametrize("data", [b"\x84", b"\xa0", b"\x91", b"!\x9a"])
+def test_only_the_five_realtime_commands_are_sent(data):
+    session, fake, _ = connected()
+    before = list(fake.realtime_received)
+    assert of(session.send_realtime(data), Refused)
+    assert fake.realtime_received == before
+
+
+def test_queued_line_is_checked_again_before_it_is_sent():
+    session, fake, clock = connected()
+    fake.planner_full = True
+    lines = [f"G1X{i}Y{i}F100" for i in range(20)]
+    for line in lines:
+        session.send_line(line)
+    queued = session.queued_lines
+    assert queued > 1
+    fake.state = "Door"  # safety door opened while lines waited
+    clock.advance(0.2)
+    run(session, fake)  # the Door report arrives; nothing has room yet
+    fake.planner_full = False
+    events = run(session, fake)
+    refused = of(events, Refused)
+    assert refused and "(it was queued)" in refused[0].reason
+    assert any(f"{queued - 1} more" in n.message for n in of(events, Notice))
+    assert session.queued_lines == 0
+    sent_after_door = [line for line in fake.received_lines if line in lines[-queued:]]
+    assert sent_after_door == []
+
+
+def test_lines_blocked_between_an_alarm_and_the_welcome_line():
+    session, fake, clock = connected()
+    fake.inject("ALARM:6")  # homing reset; GRBL prints the welcome line next
+    session.step()
+    assert session.machine.state == "Alarm"
+    assert "resetting" in of(session.send_line("$H"), Refused)[0].reason
+    fake.inject(fake.welcome)
+    events = session.step()
+    assert not any("unexpectedly" in n.message for n in of(events, Notice))
+    clock.advance(0.2)
+    fake.state = "Alarm"
+    run(session, fake)
+    assert of(session.send_line("$H"), LineSent)
+
+
+def test_limit_alarm_does_not_wait_for_a_welcome_line():
+    session, fake, clock = connected()
+    fake.trigger_alarm(2)  # locks GRBL; no welcome until a soft reset
+    events = []
+    for _ in range(30):
+        clock.advance(0.2)
+        events += run(session, fake)
+    assert not any("no welcome" in n.message for n in of(events, Notice))
+
+
+def test_unexpected_reset_with_lines_in_flight_warns_about_matching():
+    session, fake, _ = connected()
+    fake.planner_full = True
+    session.send_line("G4P1")
+    fake.press_reset()
+    events = session.step()
+    assert any("wrong line" in n.message for n in of(events, Notice))
+
+
+class MuteFake(FakeGrbl):
+    """A fake that can stop answering status queries, like a hung controller."""
+
+    mute = False
+
+    def _run_realtime_pass(self, flags):
+        if self.mute:
+            flags = flags - {STATUS_QUERY}
+        super()._run_realtime_pass(flags)
+
+
+def test_missing_status_reports_make_the_state_untrusted():
+    session, fake, clock = connected(MuteFake())
+    fake.mute = True
+    events = []
+    for _ in range(9):
+        clock.advance(0.2)
+        events += run(session, fake)
+    assert of(events, StatusStale) == []  # 1.8 s: not yet
+    clock.advance(0.2)
+    events = run(session, fake)
+    assert of(events, StatusStale)[0].stale
+    assert session.status_stale
+    assert "no recent status" in of(session.send_line("$$"), Refused)[0].reason
+    assert of(session.send_realtime(SOFT_RESET), RealtimeSent)  # real-time still allowed
+
+    fake.mute = False
+    clock.advance(0.2)
+    events = run(session, fake)
+    assert StatusStale(False, 0.0) in events
+    assert not session.status_stale
+
+
+def test_status_timeout_restarts_after_a_welcome_line():
+    session, fake, clock = connected(MuteFake())
+    fake.mute = True
+    clock.advance(1.5)
+    fake.press_reset()
+    session.step()
+    clock.advance(1.0)  # 2.5 s since the last report, 1.0 s since the reset
+    assert of(session.step(), StatusStale) == []

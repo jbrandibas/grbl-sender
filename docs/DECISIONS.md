@@ -366,3 +366,49 @@ Joe's call.
 **Decision:** If a session call raises anything other than a lost link (which means a bug), the worker logs the traceback, closes the port, and reports "internal error; connection closed". The thread stays up for the next connect.
 
 **Why:** The spec says no crash. A session in a state nobody understands should not stay connected to a machine.
+
+## 2026-12-01: Slice 3 review fixes
+
+A fresh review of slice 3 found no blockers. It found the problems below, which are now fixed. Where these conflict with the slice 3 entries above, these win.
+
+### Queued console lines are checked again before they are written
+
+**Decision:** Just before a queued line is written, it goes through the same checks as when it was typed. If the machine has moved to a state where the line isn't allowed (Door, Jog, a limit lock, a reset), that line is refused and **every** line queued behind it is dropped, with a note in the log. The session's own `$I` is exempt: it is sent while the state is still unknown, by design.
+
+**Why:** Before this, a line queued while Idle was sent later even if the machine had gone to Door in the meantime. The whole queue is dropped because later lines may depend on the refused one (modal G-code), so sending them alone could do something different from what was typed.
+
+### Only five real-time commands can be sent
+
+**Decision:** The console, the burst field and the session send only `?`, `!`, `~`, `0x18` and `0x85`. A `?`, `!` or `~` is only treated as a real-time command when it is the whole input (after trimming spaces). `~é` is refused, not sent as `~`. Non-ASCII in the burst field is refused, not turned into `?`.
+
+**Why:** GRBL also acts on other bytes ≥ 0x80: feed and spindle overrides, coolant toggles, and `0x84` (safety door), which leads to a state the app doesn't handle yet. Nothing in this slice needs them. Before this, a typo could send a cycle start and resume a held move.
+
+### After an alarm that resets GRBL, lines wait for the welcome line
+
+**Decision:** Every alarm except 1 and 2 resets GRBL at once (HARDWARE-CHECKS #16). After one of those alarms, console lines are refused until the welcome line arrives, or for 5 s, the same as after our own soft reset. Limit alarms (1, 2) lock GRBL instead, and `needs_reset` already refuses lines then.
+
+**Remaining limit:** a reset we didn't cause and saw no sign of (the control box Reset button, a power blip) can't be guarded. A line written just after it can be answered after its welcome line. The reply would then be matched to the next line, and the count is briefly too low. When an unexpected welcome arrives with lines in flight, the log now says "replies just after this may be matched to the wrong line".
+
+### Status reports that stop arriving make the state untrusted
+
+**Decision:** If no status report arrives for 2 s while connected (10 polls at 200 ms), the session emits `StatusStale`, console lines are refused, and the status panel greys out the state and adds "(no reports)". Real-time commands, Soft reset included, still work. When reports come back, everything returns to normal and the next report is always logged. The 2 s count restarts at every welcome line.
+
+**Why:** Before this, a hung controller, or a USB driver that keeps accepting writes after an unplug (HARDWARE-CHECKS #26), would leave a green "Idle" on screen indefinitely, with the console still trusting it.
+
+**Still deferred:** the slice 2 review deferred "ordering commands against status reports" to this slice. It is not done here. A console line is checked against the latest snapshot, which can be up to one poll old. The streaming slice must handle this before `start()` trusts a snapshot (see "Deferred from the review", slice 2).
+
+### Smaller fixes
+
+- `Session.connect()` emits `Connecting`, so the log has a timestamped `== connecting` line. #27 measures the gap from it to `== connected`.
+- **Correction:** "Every log line has a millisecond timestamp, taken on the worker thread as soon as the line is read" was too strong. Every event from one session call gets one timestamp, taken just after the call returns. That is normally within about 10 ms of the line arriving. HARDWARE-CHECKS says to expect a few milliseconds of slack.
+- **HARDWARE-CHECKS fixes:**
+  - #11: a `$J=` jog past the limit is rejected with `error:15` and raises no alarm. The check now uses a G-code move past travel, or a limit switch pressed by hand.
+  - The test moves now say to move away from the homing corner.
+  - #7 and #16 now say to re-home afterwards.
+  - #21 now says to check that the `~` was sent before `Hold:0`.
+  - #22 now says to repeat the check 5 times, because the background poll can land just before the burst.
+
+### Not changed
+
+- **No "poll off" setting for #22.** Joe chose 200 ms and 100 ms only, so repeating the check is the mitigation.
+- **`$RST=*` / `$RST=$` / `$RST=#` pass through with no confirmation.** They restore defaults in GRBL's settings, which would wipe the Vasto's steps/mm and limits. This is left for Joe to decide.

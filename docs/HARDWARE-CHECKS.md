@@ -18,7 +18,7 @@ Anything that involves motion is an **air test**: spindle off, Z raised, a hand 
 | 8 | A soft reset after a completed feed hold (`Hold:0`) does **not** cause an alarm, and the position is kept. | The spec's Stop sequence (hold, wait, reset) | **Air test:** start a move, send `!`, wait for `Hold:0`, then send `0x18`. Expect only the welcome line, state Idle, position unchanged. | open |
 | 9 | A feed hold (`!`) during a jog cancels the jog and returns to Idle. | Fake real-time handling | **Air test:** jog a long distance slowly, send `!`, and check the state. | open |
 | 10 | Jog cancel (`0x85`) does not flush non-jog lines from the RX buffer. | Fake real-time handling, jog UI | Hard to observe directly. Revisit during the jog UI work. | open |
-| 11 | Hard and soft limit alarms (1 and 2) print `[MSG:Reset to continue]`, then ignore everything except a soft reset. | Fake critical-alarm lock, alarm UI | **Air test, carefully:** if soft limits are on (`$20=1`), jog past the travel limit. | open |
+| 11 | Hard and soft limit alarms (1 and 2) print `[MSG:Reset to continue]`, then ignore everything except a soft reset. | Fake critical-alarm lock, alarm UI | **Air test, carefully.** Hard limit (alarm 1): with hard limits on (`$21=1`) and the machine Idle, press a limit switch by hand. Soft limit (alarm 2): with soft limits on (`$20=1`), send a G-code move past travel, e.g. `G53 G1 X<past the limit> F300`. A `$J=` jog past the limit is rejected with `error:15` instead and raises no alarm. | open |
 | 12 | `?` status queries are still answered while GRBL is locked after a critical alarm. | Fake (answers `?` while locked) | Same session as #11: send `?` before resetting. | open |
 | 13 | With `$10=1`, status reports include `MPos` and `FS`, and include `WCO` only some of the time. | Fake status format, machine model (next slice) | Send `?` several times and compare the fields. Check `$10` in the `$$` output. | open |
 | 14 | Alarm 10 means a dual-axis homing failure on this build. | `grbl_codes.ALARM_MESSAGES` | Appears only if Y squaring fails during homing. Note it if it ever shows up. | open |
@@ -39,21 +39,27 @@ Anything that involves motion is an **air test**: spindle off, Z raised, a hand 
 
 ## Running the air tests from the app
 
-`python -m grbl_sender.app`, pick the port, Connect. Everything below uses the console and the Real-time buttons. Set **Status reports** to **All** when a check asks you to record every report, and **Status poll** to **100 ms** for #15, #20 and #23. Use **Save log…** afterwards; every line has a millisecond timestamp.
+`python -m grbl_sender.app`, pick the port, Connect. Everything below uses the console and the Real-time buttons. Set **Status reports** to **All** when a check asks you to record every report, and **Status poll** to **100 ms** for #15, #20 and #23. Use **Save log…** afterwards. Every line has a millisecond timestamp, taken when the sender reads the line, so expect a few milliseconds of slack.
 
-A slow, long move to start from Idle (after homing): `G91 G1 X200 F300` (relative, so it moves 200 mm from wherever it is: check there's room). A faster one for #15/#20/#21: raise `F` to your fastest cutting feed. Put the machine back with `G90` afterwards.
+**Test moves.** Start from Idle after homing. Move **away from the homing corner**: if X homes to its maximum, use `X-200` instead of `X200` below.
+- **Slow move:** `G91 G1 X200 F300` (relative: it moves 200 mm from wherever it is, so check there's room).
+- **Fast move** (#15, #20, #21): the same move with `F` raised to your fastest cutting feed.
+- **Afterwards:** send `G90` to go back to absolute mode.
+
+**Re-home** after anything that ends in `ALARM:3` or `ALARM:6` (#7, #16, #25b): position is lost.
 
 | # | In the app |
 |---|---|
-| 7 | Start the slow move, then **Soft reset**. Log shows `ALARM:3`, welcome, unlock message, in order. |
+| 7 | Start the slow move, then **Soft reset**. Expect `ALARM:3`, the welcome line, then the unlock message, in that order. Re-home. |
 | 8 | Start the slow move, **Feed hold**, wait for `Hold:0` in the log, then **Soft reset**. |
-| 9 | Send `$J=G91 X200 F300` from the console, then **Feed hold**. |
-| 11, 12 | Only with soft limits on: jog past the travel limit with `$J=…`. Before resetting, press **Status ?** and check a report comes back. |
-| 15, 20 | Poll 100 ms, status reports **All**. Start the fast move, **Feed hold**, read the `Hold:1` → `Hold:0` timestamps. |
-| 16 | `$H`, then **Soft reset** while it homes. |
+| 9 | Send `$J=G91 X200 F300` from the console (away from the homing corner), then **Feed hold**. |
+| 11, 12 | See #11's "How to check" for the safe ways to cause each alarm. Before resetting, press **Status ?** and check that a report comes back (#12). Then **Soft reset**. |
+| 15, 20 | Poll 100 ms, status reports **All**. Start the fast move, **Feed hold**, then read the `Hold:1` → `Hold:0` timestamps. |
+| 16 | `$H`, then **Soft reset** while it homes. Re-home. |
 | 19 | Machine Idle: **Feed hold**, **Status ?**, then **Cycle start**. |
-| 21 | Start the fast move, press **Feed hold** then **Cycle start** straight away. The log should stay in `Hold`. Then press **Cycle start** again and expect `Run`. |
-| 22 | Status reports **All**. Start the slow move, type `!?` in the **Burst** field, Send burst. The next report in the log is the answer. |
-| 23, 24, 25 | Poll 100 ms, status reports **All**, press the control box buttons and save the log. For #24c type `G4P0`, `M0`, `G4P0` one at a time in the console: each line's `ok` shows `[the line]` it answers. |
+| 21 | Start the fast move. Press **Feed hold** then **Cycle start** straight away. **Check:** the `>> ~` line must be timestamped **before** the first `Hold:0` report; if it isn't, the clicks were too slow, so try again. Expect the log to stay in `Hold`. Then press **Cycle start** again and expect `Run`. |
+| 22 | Status reports **All**. Start the slow move, type `!?` in the **Burst** field and press Send burst. The first report after the `>> ! ? (feed hold, status query)` line answers it. **Repeat 5 times.** The app's own 200 ms poll can occasionally land just before the burst and print a pre-hold report of its own, so trust the result only if it's the same every time. |
+| 23, 24, 25 | Poll 100 ms, status reports **All**. Press the control box buttons, then save the log. For #24c, type `G4P0`, `M0`, `G4P0` one at a time in the console: each `ok` shows `[the line]` it answers. |
+| 27 | The log shows `== connecting` when the port opens and `== connected` at the welcome line. The gap between them is the answer. |
 
 Not from the app: #5 (`\r\n` line endings) still needs a plain serial terminal, because the app always sends `\n`.
