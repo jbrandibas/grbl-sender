@@ -38,6 +38,7 @@ docs/
   SPEC-mvp.md      # current milestone spec
   DECISIONS.md     # decision log, append-only
   HARDWARE-CHECKS.md  # GRBL behaviours awaiting confirmation on the real machine
+  MACHINE-SETTINGS.md # Joe's backup of the Vasto's $$ / $# / $N output; Joe edits it
 ```
 
 ## Commands

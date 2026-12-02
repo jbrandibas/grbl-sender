@@ -283,3 +283,40 @@ def test_poll_interval_reaches_the_session(qtbot, controller_for):
     qtbot.wait(150)
     fast = polls_in(1.0)  # about 10 at 100 ms
     assert slow <= 6 and fast >= 8, (slow, fast)
+
+
+# --- Settings resets ------------------------------------------------------------------
+
+
+def test_settings_reset_asks_and_can_be_cancelled(qtbot, window):
+    connect(qtbot, window)
+    asked = []
+    window.confirm_unlock = lambda: True
+    window.confirm_settings_reset = lambda command, erased: asked.append(command) or False
+    window.console.line_submitted.emit(" $rst=* ")
+    assert asked == ["$RST=*"]
+    assert log_has(window, "!! not sent: $RST=*: settings reset cancelled")
+    window.console.line_submitted.emit("$$")
+    qtbot.waitUntil(lambda: log_has(window, "<< ok  [$$]"), timeout=WAIT_MS)
+    assert not any(line.startswith("$RST") for line in window.fakes[0].fake.received_lines)
+
+
+@pytest.mark.parametrize("command", ["$RST=$", "$RST=#", "$RST=*"])
+def test_confirmed_settings_reset_is_sent(qtbot, window, command):
+    connect(qtbot, window)
+    window.confirm_settings_reset = lambda c, erased: True
+    window.console.line_submitted.emit(command)
+    qtbot.waitUntil(lambda: log_has(window, f"<< ok  [{command}]"), timeout=WAIT_MS)
+
+
+def test_settings_reset_warning_text():
+    from grbl_sender.core.session import SETTINGS_RESETS
+    from grbl_sender.ui.main_window import UNLOCK_WARNING, settings_reset_warning
+
+    text = settings_reset_warning("$RST=*", SETTINGS_RESETS["$RST=*"])
+    assert "PERMANENTLY ERASES" in text
+    assert "cannot be undone" in text
+    assert "docs/MACHINE-SETTINGS.md" in text
+    for item in SETTINGS_RESETS["$RST=*"]:
+        assert item in text
+    assert "PERMANENTLY" not in UNLOCK_WARNING

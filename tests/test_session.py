@@ -29,6 +29,7 @@ from grbl_sender.core.session import (
     is_unlock_command,
     parse_realtime_burst,
     prepare_console_line,
+    settings_reset_scope,
 )
 from grbl_sender.sim.fake_grbl import FakeGrbl
 
@@ -644,3 +645,35 @@ def test_status_timeout_restarts_after_a_welcome_line():
     session.step()
     clock.advance(1.0)  # 2.5 s since the last report, 1.0 s since the reset
     assert of(session.step(), StatusStale) == []
+
+
+# --- Settings resets ($RST) -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("text", ["$RST=$", " $rst=$ ", "$RST = $"])
+def test_settings_reset_scope_dollar(text):
+    erased = settings_reset_scope(text)
+    assert erased is not None and len(erased) == 1
+    assert "$$ setting" in erased[0]
+
+
+def test_settings_reset_scope_hash_and_star():
+    hash_scope = settings_reset_scope("$RST=#")
+    star_scope = settings_reset_scope("$rst=*")
+    assert any("G54" in item for item in hash_scope)
+    assert not any("$$" in item for item in hash_scope)
+    assert set(settings_reset_scope("$RST=$")) | set(hash_scope) <= set(star_scope)
+    assert any("$N startup" in item for item in star_scope)
+
+
+@pytest.mark.parametrize("text", ["$RST", "$RST=", "$RST=X", "$$", "$X", "G0X1", "$RST=*!"])
+def test_settings_reset_scope_ignores_everything_else(text):
+    assert settings_reset_scope(text) is None
+
+
+def test_fake_answers_settings_reset_in_idle_and_alarm_only():
+    session, fake, _ = connected()
+    session.send_line("$RST=#")
+    replies = [e.raw for e in of(run(session, fake), Received)]
+    assert "[MSG:Restoring defaults]" in replies
+    assert fake.received_lines[-1] == "$RST=#"

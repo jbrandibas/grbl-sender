@@ -47,6 +47,8 @@ from grbl_sender.core.session import (
     StatusStale,
     is_unlock_command,
     parse_realtime_burst,
+    prepare_console_line,
+    settings_reset_scope,
 )
 from grbl_sender.core.transport import PortInfo
 from grbl_sender.ui.console_panel import ConsolePanel
@@ -65,6 +67,19 @@ SOFT_RESET_TOOLTIP = (
     "Software reset (0x18). Stops GRBL, but it is not an emergency stop: "
     "the machine's hardware e-stop is the safety device."
 )
+
+
+def settings_reset_warning(command: str, erased: tuple[str, ...]) -> str:
+    """Dialog text for ``$RST=...``. Deliberately blunter than the ``$X`` warning."""
+    items = "\n".join(f"  •  {item}" for item in erased)
+    return (
+        f"{command} PERMANENTLY ERASES this from the controller:\n\n{items}\n\n"
+        "This cannot be undone from the sender. If the settings are wrong afterwards, "
+        "the machine can move the wrong distance, at the wrong speed, or past its limits.\n\n"
+        "Before you continue, make sure your $$ and $# output is saved in "
+        "docs/MACHINE-SETTINGS.md so you can put it back.\n\n"
+        "Erase it now?"
+    )
 
 
 def port_label(port: PortInfo) -> str:
@@ -264,10 +279,29 @@ class MainWindow(QMainWindow):
         )
         return answer == QMessageBox.StandardButton.Yes
 
+    def confirm_settings_reset(self, command: str, erased: tuple[str, ...]) -> bool:
+        """Ask before ``$RST=$``, ``$RST=#`` or ``$RST=*``. Cancel is the default, and
+        the confirm button names the action. Tests replace it."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Critical)
+        box.setWindowTitle(f"Erase GRBL settings ({command})?")
+        box.setText(settings_reset_warning(command, erased))
+        erase = box.addButton(f"Erase ({command})", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return box.clickedButton() is erase
+
     def _on_line_submitted(self, text: str) -> None:
         if is_unlock_command(text) and not self.confirm_unlock():
             self._log_local(Refused(text.strip(), "unlock cancelled"))
             return
+        if (erased := settings_reset_scope(text)) is not None:
+            command = prepare_console_line(text)
+            if not self.confirm_settings_reset(command, erased):
+                self._log_local(Refused(command, "settings reset cancelled"))
+                return
         self.controller.send_line(text)
 
     def _on_burst_submitted(self, text: str) -> None:

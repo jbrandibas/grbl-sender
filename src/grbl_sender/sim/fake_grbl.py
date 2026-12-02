@@ -54,6 +54,11 @@ WELCOME = "Grbl 1.1h ['$' for help]"
 UNLOCK_MSG = "[MSG:'$H'|'$X' to unlock]"
 UNLOCKED_MSG = "[MSG:Caution: Unlocked]"
 RESET_TO_CONTINUE_MSG = "[MSG:Reset to continue]"
+RESTORING_DEFAULTS_MSG = "[MSG:Restoring defaults]"
+# $RST commands. Like setting writes, GRBL 1.1 accepts them in Idle or Alarm. Reply taken
+# from GRBL 1.1's system.c / report.c, not confirmed on the machine (and not worth testing
+# there). The fake records the command but restores nothing.
+_SETTINGS_RESETS = frozenset({"$RST=$", "$RST=#", "$RST=*"})
 
 _MOTION_STATES = frozenset({"Run", "Jog", "Home"})
 _PROGRAM_PAUSE = frozenset({"M0", "M00"})  # M1 is ignored by GRBL 1.1
@@ -370,6 +375,10 @@ class FakeGrbl(Transport):
             return [f"[G54:{_axes(self.wco)}]", "ok"]
         if text in _QUERY_REPLIES:
             return [*_QUERY_REPLIES[text], "ok"]
+        if text in _SETTINGS_RESETS:
+            if self.state not in ("Idle", "Alarm"):
+                return ["error:8"]
+            return [RESTORING_DEFAULTS_MSG, "ok"]
         if _SETTING_WRITE.fullmatch(text):
             return ["ok"] if self.state in ("Idle", "Alarm") else ["error:8"]
         return ["error:3"]

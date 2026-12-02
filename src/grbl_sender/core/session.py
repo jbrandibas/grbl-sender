@@ -224,6 +224,42 @@ def is_unlock_command(text: str) -> bool:
         return False
 
 
+# What each GRBL 1.1 restore command erases, from the GRBL 1.1 command docs. The UI shows
+# this in a confirmation dialog before sending (Joe's call: the Vasto's steps/mm, travel
+# and homing settings would be lost).
+SETTINGS_RESETS: dict[str, tuple[str, ...]] = {
+    "$RST=$": (
+        "every $$ setting (steps/mm, max rates, acceleration, travel, homing, limits), "
+        "replaced by the defaults compiled into the firmware, which may not match this "
+        "machine",
+    ),
+    "$RST=#": (
+        "the G54 to G59 work offsets (your work zero)",
+        "the G28 and G30 stored positions",
+    ),
+    "$RST=*": (
+        "every $$ setting (steps/mm, max rates, acceleration, travel, homing, limits), "
+        "replaced by the defaults compiled into the firmware, which may not match this "
+        "machine",
+        "the G54 to G59 work offsets (your work zero)",
+        "the G28 and G30 stored positions",
+        "the $N startup lines",
+        "the $I build info text",
+    ),
+}
+
+
+def settings_reset_scope(text: str) -> tuple[str, ...] | None:
+    """What console input would erase, if it is ``$RST=$``, ``$RST=#`` or ``$RST=*``.
+
+    The UI must confirm these before sending them. Returns None for anything else.
+    """
+    try:
+        return SETTINGS_RESETS.get(prepare_console_line(text))
+    except ConsoleInputError:
+        return None
+
+
 def console_action(line: str) -> Action | None:
     """The safety action a cleaned console line needs, if it maps to one."""
     if line == "$H":

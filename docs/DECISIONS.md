@@ -411,4 +411,23 @@ A fresh review of slice 3 found no blockers. It found the problems below, which 
 ### Not changed
 
 - **No "poll off" setting for #22.** Joe chose 200 ms and 100 ms only, so repeating the check is the mitigation.
-- **`$RST=*` / `$RST=$` / `$RST=#` pass through with no confirmation.** They restore defaults in GRBL's settings, which would wipe the Vasto's steps/mm and limits. This is left for Joe to decide.
+- **`$RST=*` / `$RST=$` / `$RST=#` pass through with no confirmation.** They restore defaults in GRBL's settings, which would wipe the Vasto's steps/mm and limits. This is left for Joe to decide. (Decided: see the next entry.)
+
+## 2026-12-01: `$RST` from the console needs a stronger confirmation
+
+**Decision:** `$RST=$`, `$RST=#` and `$RST=*` typed in the console open a confirmation dialog before anything is sent. Spacing and case don't matter. Joe's call. The dialog:
+- Lists exactly what that command erases, using GRBL 1.1's documentation:
+  - `$RST=$`: every `$$` setting, replaced by the firmware's compiled-in defaults.
+  - `$RST=#`: the G54–G59 work offsets and the G28/G30 positions.
+  - `$RST=*`: both of those, plus the `$N` startup lines and the `$I` build info.
+- Is worded more strongly than the `$X` one: a critical icon, "PERMANENTLY ERASES", "cannot be undone", and what wrong settings do to the machine.
+- Points to `docs/MACHINE-SETTINGS.md`, the backup of `$$` and `$#` that Joe keeps.
+- Has a confirm button named "Erase ($RST=…)", not "Yes". Cancel is both the default and the Escape button, so pressing Enter by reflex cancels.
+
+Cancelling logs "settings reset cancelled", and nothing reaches GRBL. The list of what each command erases lives in `core/session.py` (`SETTINGS_RESETS`), so it can be tested without Qt.
+
+**Why:** The firmware's defaults are generic GRBL values, or whatever FoxAlien compiled in. They may not match the Vasto's steps/mm, travel or homing. After a `$RST=$`, a move can travel the wrong distance or past the limits.
+
+**Not covered:** single setting writes (`$100=…`) and startup-line writes (`$N0=…`) still go through without a dialog. They change one value the operator typed on purpose, and the backup file covers getting it back.
+
+**Fake:** `FakeGrbl` answers `$RST` with `[MSG:Restoring defaults]` and `ok` in Idle or Alarm, and `error:8` otherwise. That comes from GRBL 1.1's `system.c`. It isn't worth confirming on the machine, since that would mean wiping its settings.
