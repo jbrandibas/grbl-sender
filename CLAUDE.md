@@ -60,6 +60,7 @@ python -m grbl_sender.app
 5. Real-time commands (`?`, `!`, `~`, `0x18`, `0x85`) are sent immediately and are never counted against the planner buffer.
 6. Motion commands are only allowed in safe states (see the safety section of the spec). When in doubt, refuse the command and surface a message.
 7. Keep functions small and typed. Use type hints everywhere in `core/`.
+8. Edit docs (`docs/*.md`, `README.md`, `CLAUDE.md`) with the Edit tool, or Write for a new file. Never use Python, sed or other patch scripts on docs. A script once hit a Windows encoding error mid-write and wiped `HARDWARE-CHECKS.md` to 0 bytes.
 
 ## How we work
 
