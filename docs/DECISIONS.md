@@ -306,3 +306,128 @@ Joe's call.
 - `press_pause()`, `press_resume()` and `press_reset()` act like the control box buttons and are not recorded as bytes the sender sent.
 
 **Why:** All of this comes from reading GRBL 1.1's `protocol.c` and `gcode.c`, not from the machine (HARDWARE-CHECKS #22–#25). The earlier fake answered a `!?` with the hold already applied, and it acknowledged `M0` straight away. So the tests never saw reports in the order they really arrive, and a Resume-button test exposed the missing `M0`-`ok` signal.
+
+## 2026-12-01: Slice 3, the connection window and console
+
+### The simulator moves into the package
+
+**Decision:** `FakeGrbl` and `ThreadedFakeGrbl` move from `tests/` to `src/grbl_sender/sim/`. `python -m grbl_sender.app --simulator` connects to `make_simulated_grbl()` instead of a serial port. It's paced so a person can follow it: it boots into Alarm, takes 20 ms per line, and takes 0.5 s to stop after a feed hold. Joe's call. This supersedes the paths in the slice 1 and slice 2 entries above.
+
+**Why:** `--simulator` has to work from an installed package, not only from a checkout. It also lets the GUI be run and checked without the machine.
+
+### The connection loop is a Qt-free `core/session.py`
+
+**Decision:** `Session` covers opening the port, the 5 s welcome wait, `$I` after every welcome line, `?` polling, console lines and the lost-link handling. It's built the same way as `Streamer`: single-threaded, non-blocking, an injected clock, and every call returns events. `ui/worker.py` only runs it on a `QThread` and turns its events into signals. The streamer will be plugged into it in the streaming slice. `tests/stream_worker.py` stays until then.
+
+**Why:** CLAUDE.md rule 1. The welcome timeout, the polling, the gating and the byte counting are all tested with plain pytest against `FakeGrbl`. Qt only adds the thread.
+
+**Alternatives:** A `QThread` worker holding all of this. Its tests would need real threads and timing.
+
+### Console lines are byte-counted like the streamer
+
+**Decision:** A console line goes out only when it fits in GRBL's 127-byte RX buffer alongside every console line still waiting for a reply. Otherwise it waits in a local queue. Each `ok`/`error` is matched to the oldest line waiting, and the log shows which line it answers. A welcome line, any `ALARM:N`, or our own soft reset clears the count and the queue, with a note in the log.
+
+**Why:** Typing quickly, or pasting several lines, could otherwise overflow GRBL's buffer. Matching each reply to its line is what makes #24c readable. GRBL flushes its RX buffer on every reset, so the lines in it will never be answered.
+
+**After our soft reset:** console lines are refused until the welcome line arrives (or 5 s passes). A line written just after `0x18` could land before or after GRBL flushes its buffer, which would put the count out of step.
+
+### What the console allows
+
+**Decision:**
+- **Refused when:** not connected, the state is unknown (no status report since the last boot), or after a limit alarm (`needs_reset`).
+- **`$H`, `$X`, `$J=`** follow `allowed_actions`, like their future buttons. `$X` from the console asks for confirmation, like the Unlock button. Joe's call.
+- **Other `$` commands** pass through. GRBL answers `error:8` itself when it needs Idle, and settings writes work in Alarm (#17).
+- **G-code** is allowed in Idle, Run, Hold and Check. Hold is included because #24c sends lines while held after an `M0`. Jog is excluded: GRBL locks G-code out during a jog (`error:9`). The plan listed Jog as allowed; that was wrong.
+- **A lone `?`, `!` or `~`** is sent as the real-time command. Any other line containing a real-time or control character is refused.
+- **A lone `%`** is sent as-is, for #18. Everything else goes through `clean_line`.
+- **Line length:** a line may be up to 126 characters, which is what fits in the RX buffer with its newline. It is not held to the 79-character file limit, so #2 can send its 80-character line and see `error:11`.
+
+### Real-time burst field
+
+**Decision:** The console has a **Burst** field that sends several real-time bytes in one write: `!?`, `0x85 ?`. Every byte must be a real-time command, so nothing in a burst can reach GRBL's RX buffer or upset the count.
+
+**Why:** #22 needs `!?` as a single write. Raw non-real-time bytes (for #5's `\r\n`) are not supported, because they would break the byte count. #5 stays a plain-terminal check.
+
+### Status reports in the log, and the poll rate
+
+**Decision:**
+- The console's status-report filter has three settings: Off, Changes only (the default) and All. "Changes only" logs a report when the state or substate changes.
+- Every log line has a millisecond timestamp, taken on the worker thread as soon as the line is read.
+- The poll rate can be 200 ms (the spec default) or 100 ms. Joe's call, with only those two options.
+
+**Why:** At 5 reports a second, logging every report would bury everything else. The air tests need the substate changes (#15, #23), every report (#13, #22), and timings (#20).
+
+### UI tests use pytest-qt, offscreen
+
+**Decision:** `pytest-qt` is a dev dependency. `tests/conftest.py` sets `QT_QPA_PLATFORM=offscreen`. The UI tests run the real worker thread and window against `ThreadedFakeGrbl`. Joe's call.
+
+### An unexpected exception in the worker closes the connection
+
+**Decision:** If a session call raises anything other than a lost link (which means a bug), the worker logs the traceback, closes the port, and reports "internal error; connection closed". The thread stays up for the next connect.
+
+**Why:** The spec says no crash. A session in a state nobody understands should not stay connected to a machine.
+
+## 2026-12-01: Slice 3 review fixes
+
+A fresh review of slice 3 found no blockers. It found the problems below, which are now fixed. Where these conflict with the slice 3 entries above, these win.
+
+### Queued console lines are checked again before they are written
+
+**Decision:** Just before a queued line is written, it goes through the same checks as when it was typed. If the machine has moved to a state where the line isn't allowed (Door, Jog, a limit lock, a reset), that line is refused and **every** line queued behind it is dropped, with a note in the log. The session's own `$I` is exempt: it is sent while the state is still unknown, by design.
+
+**Why:** Before this, a line queued while Idle was sent later even if the machine had gone to Door in the meantime. The whole queue is dropped because later lines may depend on the refused one (modal G-code), so sending them alone could do something different from what was typed.
+
+### Only five real-time commands can be sent
+
+**Decision:** The console, the burst field and the session send only `?`, `!`, `~`, `0x18` and `0x85`. A `?`, `!` or `~` is only treated as a real-time command when it is the whole input (after trimming spaces). `~é` is refused, not sent as `~`. Non-ASCII in the burst field is refused, not turned into `?`.
+
+**Why:** GRBL also acts on other bytes ≥ 0x80: feed and spindle overrides, coolant toggles, and `0x84` (safety door), which leads to a state the app doesn't handle yet. Nothing in this slice needs them. Before this, a typo could send a cycle start and resume a held move.
+
+### After an alarm that resets GRBL, lines wait for the welcome line
+
+**Decision:** Every alarm except 1 and 2 resets GRBL at once (HARDWARE-CHECKS #16). After one of those alarms, console lines are refused until the welcome line arrives, or for 5 s, the same as after our own soft reset. Limit alarms (1, 2) lock GRBL instead, and `needs_reset` already refuses lines then.
+
+**Remaining limit:** a reset we didn't cause and saw no sign of (the control box Reset button, a power blip) can't be guarded. A line written just after it can be answered after its welcome line. The reply would then be matched to the next line, and the count is briefly too low. When an unexpected welcome arrives with lines in flight, the log now says "replies just after this may be matched to the wrong line".
+
+### Status reports that stop arriving make the state untrusted
+
+**Decision:** If no status report arrives for 2 s while connected (10 polls at 200 ms), the session emits `StatusStale`, console lines are refused, and the status panel greys out the state and adds "(no reports)". Real-time commands, Soft reset included, still work. When reports come back, everything returns to normal and the next report is always logged. The 2 s count restarts at every welcome line.
+
+**Why:** Before this, a hung controller, or a USB driver that keeps accepting writes after an unplug (HARDWARE-CHECKS #26), would leave a green "Idle" on screen indefinitely, with the console still trusting it.
+
+**Still deferred:** the slice 2 review deferred "ordering commands against status reports" to this slice. It is not done here. A console line is checked against the latest snapshot, which can be up to one poll old. The streaming slice must handle this before `start()` trusts a snapshot (see "Deferred from the review", slice 2).
+
+### Smaller fixes
+
+- `Session.connect()` emits `Connecting`, so the log has a timestamped `== connecting` line. #27 measures the gap from it to `== connected`.
+- **Correction:** "Every log line has a millisecond timestamp, taken on the worker thread as soon as the line is read" was too strong. Every event from one session call gets one timestamp, taken just after the call returns. That is normally within about 10 ms of the line arriving. HARDWARE-CHECKS says to expect a few milliseconds of slack.
+- **HARDWARE-CHECKS fixes:**
+  - #11: a `$J=` jog past the limit is rejected with `error:15` and raises no alarm. The check now uses a G-code move past travel, or a limit switch pressed by hand.
+  - The test moves now say to move away from the homing corner.
+  - #7 and #16 now say to re-home afterwards.
+  - #21 now says to check that the `~` was sent before `Hold:0`.
+  - #22 now says to repeat the check 5 times, because the background poll can land just before the burst.
+
+### Not changed
+
+- **No "poll off" setting for #22.** Joe chose 200 ms and 100 ms only, so repeating the check is the mitigation.
+- **`$RST=*` / `$RST=$` / `$RST=#` pass through with no confirmation.** They restore defaults in GRBL's settings, which would wipe the Vasto's steps/mm and limits. This is left for Joe to decide. (Decided: see the next entry.)
+
+## 2026-12-01: `$RST` from the console needs a stronger confirmation
+
+**Decision:** `$RST=$`, `$RST=#` and `$RST=*` typed in the console open a confirmation dialog before anything is sent. Spacing and case don't matter. Joe's call. The dialog:
+- Lists exactly what that command erases, using GRBL 1.1's documentation:
+  - `$RST=$`: every `$$` setting, replaced by the firmware's compiled-in defaults.
+  - `$RST=#`: the G54–G59 work offsets and the G28/G30 positions.
+  - `$RST=*`: both of those, plus the `$N` startup lines and the `$I` build info.
+- Is worded more strongly than the `$X` one: a critical icon, "PERMANENTLY ERASES", "cannot be undone", and what wrong settings do to the machine.
+- Points to `docs/MACHINE-SETTINGS.md`, the backup of `$$` and `$#` that Joe keeps.
+- Has a confirm button named "Erase ($RST=…)", not "Yes". Cancel is both the default and the Escape button, so pressing Enter by reflex cancels.
+
+Cancelling logs "settings reset cancelled", and nothing reaches GRBL. The list of what each command erases lives in `core/session.py` (`SETTINGS_RESETS`), so it can be tested without Qt.
+
+**Why:** The firmware's defaults are generic GRBL values, or whatever FoxAlien compiled in. They may not match the Vasto's steps/mm, travel or homing. After a `$RST=$`, a move can travel the wrong distance or past the limits.
+
+**Not covered:** single setting writes (`$100=…`) and startup-line writes (`$N0=…`) still go through without a dialog. They change one value the operator typed on purpose, and the backup file covers getting it back.
+
+**Fake:** `FakeGrbl` answers `$RST` with `[MSG:Restoring defaults]` and `ok` in Idle or Alarm, and `error:8` otherwise. That comes from GRBL 1.1's `system.c`. It isn't worth confirming on the machine, since that would mean wiping its settings.

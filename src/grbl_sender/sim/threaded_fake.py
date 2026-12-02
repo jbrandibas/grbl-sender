@@ -22,7 +22,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 from grbl_sender.core.transport import Transport
-from tests.fake_grbl import FakeGrbl
+from grbl_sender.sim.fake_grbl import FakeGrbl
 
 
 class BackgroundError(Exception):

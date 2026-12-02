@@ -4,8 +4,8 @@ import pytest
 
 from grbl_sender.core.protocol import FEED_HOLD, STATUS_QUERY, Status, parse_line
 from grbl_sender.core.transport import Transport, TransportError
-from tests.fake_grbl import WELCOME
-from tests.threaded_fake import BackgroundError, ThreadedFakeGrbl
+from grbl_sender.sim.fake_grbl import WELCOME
+from grbl_sender.sim.threaded_fake import BackgroundError, ThreadedFakeGrbl
 
 
 @pytest.fixture

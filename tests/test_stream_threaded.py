@@ -23,8 +23,8 @@ from grbl_sender.core.streamer import (
     StreamRefused,
     StreamState,
 )
+from grbl_sender.sim.threaded_fake import ThreadedFakeGrbl
 from tests.stream_worker import StreamWorker
-from tests.threaded_fake import ThreadedFakeGrbl
 
 
 def motion_program(n):
